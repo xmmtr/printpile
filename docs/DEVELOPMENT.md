@@ -96,6 +96,12 @@ pwsh -NoProfile -File ./build.ps1 -Publish
 - 本地生成的是便携目录，发布的安装程序和 Win7 精简版采用各自的发布流程。
 - [Windows 工作流](../.github/workflows/windows.yml) 在提交到主线和提出 PR 时执行同一脚本。需要桌面、驱动和真实 Office 环境的项目单独验证。
 
+### 维护下载入口
+
+用户可直接分享[统一下载页](https://github.com/xmmtr/printpile/releases/latest)。两个系列独立编号，Windows 11 / 10 主线作为默认发行版。单独更新 Win7 精简版时保留主线的 Latest 标记。
+
+发布后同步检查 [README 下载区](../README.md#下载安装)、[英文下载链接](../README.md#english)和两个当前发行页顶部的链接。安装包、便携包、源码包和 SHA-256 清单都使用各自标签下的固定地址。两份校验清单同名，核对时请匹配系统和文件名。
+
 ## 常见问题
 
 | 现象 | 如何排查 |

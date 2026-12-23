@@ -1,6 +1,8 @@
 # 更新日志
 
-格式参考 Keep a Changelog；日期为发布日。
+[下载 Windows 11 / 10 主线和 Windows 7 精简版](https://github.com/xmmtr/printpile/releases/latest) · [查看 Win7 更新记录](#win7-精简版) · [所有历史版本](https://github.com/xmmtr/printpile/releases)
+
+两个系列独立编号，日期为各自的发布日期。
 
 ## 主线（Windows 10 / 11）
 
