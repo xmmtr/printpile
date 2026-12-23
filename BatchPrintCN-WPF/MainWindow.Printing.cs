@@ -64,9 +64,32 @@ namespace BatchPrintCN
             var (applied, templateName) = await PrintSettingsPanel.ShowAsync(_options, (PrinterBox.Text ?? "").Trim());
             if (!applied) return;
             _templateName = templateName;
+            foreach (RowVm r in _rows) r.SetGlobalOptionsHint(_options);   // E：全局设置变化后列表页序提示同步
             UpdateStatus();
             AppendLog(L("s.PrintSettingsUpdated") + _options.Summary()
                 + (string.IsNullOrEmpty(_templateName) ? "" : "（" + L("s.TemplateLabel") + _templateName + "）"));
+        }
+
+        // C（V13）：执行权租约与当前运行批次。同一时刻最多一个活动批次（含停在确认框的手动批次）。
+        private readonly BatchCoordinator _batches = new BatchCoordinator();
+        private PrintBatch _runningBatch;
+        private volatile bool _stopRequested;
+        private QueueCancelResult _queueCancellation;
+        // D（V16）：暂停队列未清时点单项重试——记录原待办与进度，收尾时合并恢复，不能被单文件结果覆盖。
+        private List<RowVm> _retrySavedRemaining;
+        private RowVm _retryRow;
+        private int _retrySavedProgressTotal;
+        private int _retrySavedProgressBase;
+        internal BatchCoordinator BatchesForTest { get { return _batches; } }
+
+        /// <summary>C（V13）：创建本批次独立的参数快照（含运行时注入项），与之后共享的界面选择隔离。</summary>
+        private PrintOptions SnapshotBatchOptions()
+        {
+            var clone = _options.Clone();
+            clone.KeepConvertedPdf = SettingsService.KeepConvertedPdf;
+            clone.ConvertOutputDirectory = SettingsService.ConvertOutputDirectory;
+            clone.PrintoutDirectory = SettingsService.PrintoutDirectory;
+            return clone;
         }
 
         private async void OnStart(object sender, RoutedEventArgs e)
@@ -75,54 +98,142 @@ namespace BatchPrintCN
 
             string printer = (PrinterBox.Text ?? "").Trim();
             if (printer == L("s.MsgNoPrinter") || printer.Length == 0) { MessageBox.Show(this, L("s.MsgNoPrinter"), L("s.Warning"), MessageBoxButton.OK, MessageBoxImage.Warning); return; }
-            _lastPrinter = printer;
-            _lastError = null;
 
-            List<PrintJob> jobs;
-            if (_remaining != null && _remaining.Count > 0)
+            bool resume = _remaining != null && _remaining.Count > 0;
+            List<PrintJob> preparedJobs = null;
+            PrintBatch batch = null;
+            try
             {
-                // R2：继续打印剩余文件（跳过已完成，不重复）
-                // 修整1/B-1（V4.4）：续打走"行"而不是 job 快照——中途改过该文件参数（或列里的份数/页码）照常生效
-                jobs = TakeRemainingJobs();
-                if (_records == null) _records = new List<PrintRecord>();
+                // C（V13）：打开确认框前先保留执行权——确认期间到达的监视任务只能拿到 Busy，候选留在引擎里。
+                batch = await ManualBatchFlow.ReserveAndConfirmAsync(
+                    _batches, printer,
+                    async () =>
+                    {
+                        _lastError = null;
+                        if (resume)
+                        {
+                            // R2：继续打印剩余文件（跳过已完成，不重复）
+                            // D（V16）：续打只按剩余行重新合并参数，目标打印机固定为本次选定值。
+                            List<RowVm> resumeRows = new List<RowVm>(_remaining ?? new List<RowVm>());
+                            TakeRemainingJobs();
+                            if (_records == null) _records = new List<PrintRecord>();
+                            preparedJobs = FilterPrintableRows(resumeRows);
+                            if (preparedJobs.Count == 0)
+                            {
+                                AppendLog(L("s.LogNoPrintableAll"));
+                                if (IsVisible) MessageBox.Show(this, L("s.MsgNoPrintable"), L("s.Hint"), MessageBoxButton.OK, MessageBoxImage.Information);
+                                return false;
+                            }
+                            return true;
+                        }
+                        if (_rows.Count == 0) { MessageBox.Show(this, L("s.MsgNoFiles"), L("s.Hint"), MessageBoxButton.OK, MessageBoxImage.Information); return false; }
+                        // F13：只处理勾选文件；未勾选行标「已跳过」并记日志
+                        var checkedRows = _rows.Where(r => r.Checked).ToList();
+                        var skippedRows = _rows.Where(r => !r.Checked).ToList();
+                        foreach (RowVm r in skippedRows) r.SetStatus(L("s.StatusSkipped"), false);
+                        if (checkedRows.Count == 0) { MessageBox.Show(this, L("s.MsgNoChecked"), L("s.Hint"), MessageBoxButton.OK, MessageBoxImage.Information); return false; }
+                        if (skippedRows.Count > 0) AppendLog(L("s.LogSkipped").Replace("{0}", skippedRows.Count.ToString()));
+                        MergeOverrides(checkedRows);
+                        _records = new List<PrintRecord>();
+
+                        // F5（V4.4）：日志留痕"这一批里几个文件用了自己的参数"
+                        int customCount = checkedRows.Count(r => r.IsCustom);
+                        if (customCount > 0) AppendLog(L("s.LogCustom").Replace("{0}", customCount.ToString()));
+
+                        // 修整20（五批）：新开一轮 → 失败计数与耗时样本清零（停止→继续 走上面那条分支，样本要累计）
+                        _progFailTotal = 0;
+                        _fileSeconds.Clear();
+
+                        // F3：任务规划确认（U2-6 起为 ContentDialog）；修整4：「修改设置」改完回到规划框，取消/确认才离开
+                        // V4.7 拆分1：F7 监视自动开始已移出，开始打印一律走这张规划确认框——与 V4.4 行为一致。
+                        if (!await ConfirmPlanAsync(checkedRows, printer)) return false;
+                        // E（V17/V18）：确认后按最终参数再判一次；无可打印页的行明示原因并跳过，不提交该文件。
+                        MergeOverrides(checkedRows);
+                        preparedJobs = FilterPrintableRows(checkedRows);
+                        if (preparedJobs.Count == 0)
+                        {
+                            AppendLog(L("s.LogNoPrintableAll"));
+                            if (IsVisible) MessageBox.Show(this, L("s.MsgNoPrintable"), L("s.Hint"), MessageBoxButton.OK, MessageBoxImage.Information);
+                            return false;
+                        }
+                        // 修整6（V4.4）：进度条分母 = 本批实际提交的文件数
+                        _progressTotal = preparedJobs.Count;
+                        _progressBase = 0;
+                        return true;
+                    },
+                    SnapshotBatchOptions,
+                    () => preparedJobs,
+                    ex =>
+                    {
+                        AppendLog(L("s.Error") + ": " + ex.Message);
+                        try { if (_printBusy) SetControlsBusy(false); } catch { }
+                    });
+                if (batch == null) return;
+                _lastPrinter = printer;
+                SetControlsBusy(true);
+                Progress.Minimum = _progressBase;
+                Progress.Maximum = _progressTotal;
+                Progress.Value = _progressBase;
+                _progDoneRun = 0; _curFileStart = null;   // 修整20：引擎的 done 每轮从 0 重数，分子靠 _progressBase 续
+                UpdateProgressText();
+                StatusText.Text = L("s.StatusPrinting").Replace("{0}", batch.Jobs.Count.ToString());
+                if (!StartWorker(batch)) _batches.Release(batch);
+                else if (resume) _remaining = null;   // 校验、保存位置及线程启动均成功后，续打任务才由工作线程接手。
             }
-            else
+            catch (Exception ex)
             {
-                if (_rows.Count == 0) { MessageBox.Show(this, L("s.MsgNoFiles"), L("s.Hint"), MessageBoxButton.OK, MessageBoxImage.Information); return; }
-                // F13：只处理勾选文件；未勾选行标「已跳过」并记日志
-                var checkedRows = _rows.Where(r => r.Checked).ToList();
-                var skippedRows = _rows.Where(r => !r.Checked).ToList();
-                foreach (RowVm r in skippedRows) r.SetStatus(L("s.StatusSkipped"), false);
-                if (checkedRows.Count == 0) { MessageBox.Show(this, L("s.MsgNoChecked"), L("s.Hint"), MessageBoxButton.OK, MessageBoxImage.Information); return; }
-                if (skippedRows.Count > 0) AppendLog(L("s.LogSkipped").Replace("{0}", skippedRows.Count.ToString()));
-                MergeOverrides(checkedRows);
-                jobs = checkedRows.Select(r => r.Job).ToList();
-                _records = new List<PrintRecord>();
-
-                // F5（V4.4）：日志留痕"这一批里几个文件用了自己的参数"
-                int customCount = checkedRows.Count(r => r.IsCustom);
-                if (customCount > 0) AppendLog(L("s.LogCustom").Replace("{0}", customCount.ToString()));
-
-                // 修整6（V4.4）：进度条分母 = 本次开始打印时勾选的文件总数（停止后续打从原进度续滚，不归零）
-                _progressTotal = checkedRows.Count;
-                _progressBase = 0;
-                // 修整20（五批）：新开一轮 → 失败计数与耗时样本清零（停止→继续 走上面那条分支，样本要累计）
-                _progFailTotal = 0;
-                _fileSeconds.Clear();
-
-                // F3：任务规划确认（U2-6 起为 ContentDialog）；修整4：「修改设置」改完回到规划框，取消/确认才离开
-                // V4.7 拆分1：F7 监视自动开始已移出，开始打印一律走这张规划确认框——与 V4.4 行为一致。
-                if (!await ConfirmPlanAsync(checkedRows, printer)) return;
+                if (batch != null) _batches.Release(batch);
+                AppendLog(L("s.Error") + ": " + ex.Message);
+                try { if (_printBusy) SetControlsBusy(false); } catch { }
             }
+        }
 
-            SetControlsBusy(true);
-            Progress.Minimum = _progressBase;
-            Progress.Maximum = _progressTotal;
-            Progress.Value = _progressBase;
-            _progDoneRun = 0; _curFileStart = null;   // 修整20：引擎的 done 每轮从 0 重数，分子靠 _progressBase 续
-            UpdateProgressText();
-            StatusText.Text = L("s.StatusPrinting").Replace("{0}", jobs.Count.ToString());
-            StartWorker(jobs);
+        internal static PagePlanResult ImagePlan()
+        {
+            return new PagePlanResult
+            {
+                TotalPages = 1,
+                Sequence = new[] { 0 },
+                SourcePages = new[] { 0 },
+                Status = PagePlanStatus.Ok,
+                ParsedCount = 1,
+                ValidCount = 1,
+                PrintableCount = 1
+            };
+        }
+
+        /// <summary>E（V17/V18）：判定该行当前参数是否有可打印页。总页数未知（Office 未转换）返回 true，由引擎转换后判定。</summary>
+        internal static bool IsPrintableRow(RowVm r, PrintOptions global, out PagePlanResult plan)
+        {
+            plan = null;
+            if (r == null || r.Job == null) return false;
+            if (r.Job.Kind == DocKind.Image) { plan = ImagePlan(); return true; }   // 图片按单页逻辑直出
+            if (r.PageTotal <= 0) return true;
+            PrintOptions eff = EffectiveOptions.Resolve(global ?? new PrintOptions(), r.Override);
+            plan = PrintPlan.Resolve(r.PageTotal, r.EffectiveRangeText, null, eff);
+            return plan.Status == PagePlanStatus.Ok;
+        }
+
+        /// <summary>E：列表/预览/确认/执行共用的行级页序解析（总页数未知返回 null）。</summary>
+        internal PagePlanResult RowPlanFor(RowVm r, PrintOptions global = null)
+        {
+            IsPrintableRow(r, global ?? _options, out PagePlanResult plan);
+            return plan;
+        }
+
+        /// <summary>E（V17/V18）：过滤出可打印行；无有效页的行标黄并写明不会提交，留在列表等用户修正或跳过。</summary>
+        internal List<PrintJob> FilterPrintableRows(List<RowVm> rows)
+        {
+            var jobs = new List<PrintJob>();
+            foreach (RowVm r in rows)
+            {
+                if (IsPrintableRow(r, _options, out PagePlanResult plan)) { jobs.Add(r.Job); continue; }
+                string reason = plan != null && plan.Status == PagePlanStatus.EmptyRangeInvalid
+                    ? L("s.StatusNoPrintable") : L("s.StatusNoPrintableFiltered");
+                r.SetStatus(reason, false, RowStatusKind.RangeInvalid);
+                AppendLog(L("s.LogNoPrintable").Replace("{0}", r.Name));
+            }
+            return jobs;
         }
 
         /// <summary>F5（V4.4）+ 断言盲区①：把「列表列的份数/页码」与「该行逐文件覆盖」合并进 job。
@@ -131,10 +242,8 @@ namespace BatchPrintCN
         {
             foreach (RowVm r in rows)
             {
-                int n;
-                int colCopies = int.TryParse(r.Copies, out n) && n >= 1 ? n : 1;
-                r.Job.Copies = EffectiveOptions.Copies(r.Override, colCopies);
-                r.Job.RangeText = EffectiveOptions.RangeText(r.Override, r.RangeText);
+                r.Job.Copies = r.EffectiveCopies;
+                r.Job.RangeText = r.EffectiveRangeText;
                 r.Job.PageIndexes = null;
                 r.Job.Override = r.Override;
                 r.SetStatus("", false);
@@ -142,11 +251,10 @@ namespace BatchPrintCN
         }
 
         /// <summary>修整1/B-1（V4.4）：取出停止时剩余的行 → 按各行"当前"参数重新合并 → 续打任务列表。
-        /// 修整6：同时把进度基线接回停止处的值。</summary>
+        /// 修整6：同时把进度基线接回停止处的值。仅准备，尚未启动时保留原队列。</summary>
         internal List<PrintJob> TakeRemainingJobs()
         {
             var rows = _remaining ?? new List<RowVm>();
-            _remaining = null;
             MergeOverrides(rows);
             if (_progressTotal < rows.Count) { _progressTotal = rows.Count; _progressBase = 0; }
             else _progressBase = _progressTotal - rows.Count;
@@ -192,7 +300,14 @@ namespace BatchPrintCN
 
         private string PlanSummary(List<RowVm> rows, List<TaskPlanGroup> groups)
         {
-            return L("s.TaskPlanSummary").Replace("{0}", rows.Count.ToString()).Replace("{1}", groups.Count.ToString());
+            string text = L("s.TaskPlanSummary").Replace("{0}", rows.Count.ToString()).Replace("{1}", groups.Count.ToString());
+            int noPages = rows.Count(r =>
+            {
+                PagePlanResult p = RowPlanFor(r);
+                return p != null && p.Status != PagePlanStatus.Ok;
+            });
+            if (noPages > 0) text += " " + L("s.PlanNoPrintableCountFmt").Replace("{0}", noPages.ToString());
+            return text;
         }
 
         // F3：任务规划——参数（份数/页码范围/打印设置）相同的文件合并为同一任务，不同的拆分
@@ -206,7 +321,9 @@ namespace BatchPrintCN
             {
                 PrintOptions eff = EffectiveOptions.Resolve(_options, r.Override);
                 string custom = CustomMark(r.Override);
-                string key = r.Job.Copies + "|" + (r.Job.RangeText ?? "") + "|" + eff.Summary() + "|" + custom;
+                PagePlanResult rowPlan = RowPlanFor(r, _options);
+                bool noPages = rowPlan != null && rowPlan.Status != PagePlanStatus.Ok;
+                string key = r.Job.Copies + "|" + (r.Job.RangeText ?? "") + "|" + eff.Summary() + "|" + custom + "|" + (noPages ? "none" : "ok");
                 if (!map.TryGetValue(key, out TaskPlanGroup g))
                 {
                     g = new TaskPlanGroup
@@ -215,11 +332,12 @@ namespace BatchPrintCN
                         Header = printer + " · 份数 " + r.Job.Copies + " · " + eff.Summary()
                             + (string.IsNullOrEmpty(r.Job.RangeText) ? "" : " · 页码 " + r.Job.RangeText)
                             + (custom.Length == 0 ? "" : " · " + custom)
+                            + (noPages ? " · ⚠ " + L("s.PlanNoPrintable") : "")
                     };
                     map[key] = g;
                     groups.Add(g);
                 }
-                g.Files.Add(r.Name);
+                g.Files.Add(r.Name + (noPages ? " ⚠" : ""));
                 g.Jobs.Add(r.Job);
             }
             return groups;
@@ -237,14 +355,22 @@ namespace BatchPrintCN
         /// <summary>v1.2.2 功能（2026-11-13 老板需求）：打印到「Microsoft Print to PDF」前询问保存位置（每批一次）。
         /// 非虚拟打印机或设置页关了「打印前询问保存位置」时直接放行；返回 false＝用户取消（整批不打印）。
         /// 监视自动打印从后台线程进来，挂起等待用户选择（与"每次询问"语义一致）。</summary>
-        private bool EnsurePrintoutLocation()
+        private bool EnsurePrintoutLocation(string printer, out string printoutDirectory)
         {
             _printoutDirThisRun = null;
-            if (_lastPrinter == null || _lastPrinter.IndexOf("Microsoft Print to PDF", StringComparison.OrdinalIgnoreCase) < 0) return true;
+            printoutDirectory = SettingsService.PrintoutDirectory;
+            if (string.IsNullOrEmpty(printer) || printer.IndexOf("Microsoft Print to PDF", StringComparison.OrdinalIgnoreCase) < 0) return true;
             if (!SettingsService.AskPrintoutEveryTime) return true;
-            bool ok = true;
-            if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(new Action(() => ok = AskPrintoutLocationNow())); return ok; }
-            return AskPrintoutLocationNow();
+            bool ok;
+            if (!Dispatcher.CheckAccess())
+            {
+                ok = false;
+                Dispatcher.Invoke(new Action(() => ok = AskPrintoutLocationNow()));
+            }
+            else ok = AskPrintoutLocationNow();
+            if (!ok) return false;
+            printoutDirectory = _printoutDirThisRun ?? SettingsService.PrintoutDirectory;
+            return true;
         }
 
         private bool AskPrintoutLocationNow()
@@ -266,16 +392,33 @@ namespace BatchPrintCN
             return true;
         }
 
-        private void StartWorker(List<PrintJob> jobs)
+        /// <summary>C（V13）：只接受已固定打印机、任务和参数快照的批次；线程内不再读取共享的 _lastPrinter/_options。</summary>
+        internal bool StartWorker(PrintBatch batch)
         {
+            if (batch == null || batch.Options == null || batch.Jobs == null) return false;
+            string printer = batch.Printer;
+            if (string.IsNullOrWhiteSpace(printer))
+            {
+                SetControlsBusy(false);
+                return false;
+            }
             // v1.2.2 功能（2026-11-13）：虚拟打印机保存位置询问放在开线程前（UI 线程/监视线程经 Dispatcher 归位）。
             // 取消＝整批不打印：撤忙碌态、状态回就绪，并记日志。
-            if (!EnsurePrintoutLocation())
+            string printoutDir;
+            if (!EnsurePrintoutLocation(printer, out printoutDir))
             {
                 SetControlsBusy(false);
                 StatusText.Text = L("s.StatusReady").Replace("{0}", _rows.Count.ToString());
-                return;
+                return false;
             }
+            // 本批固定参数快照：落盘目录只改这份副本，不回写共享 _options。
+            batch.Options.PrintoutDirectory = printoutDir;
+            PrintOptions options = batch.Options;
+            List<PrintJob> jobs = batch.Jobs.ToList();
+            _lastPrinter = printer;   // 仅用于队列轮询显示；本批实际目标始终走局部 printer
+            _runningBatch = batch;
+            _stopRequested = false;
+            _queueCancellation = null;
             _worker = new Thread(() =>
             {
                 // M5：加密 PDF 需要密码时，回 UI 线程弹窗输入（Dispatcher.Invoke 阻塞等待用户输入）
@@ -294,13 +437,8 @@ namespace BatchPrintCN
                     catch { }
                     return result;
                 };
-                // V3.2：注入落盘/保留产物设置到打印选项
-                _options.KeepConvertedPdf = SettingsService.KeepConvertedPdf;
-                _options.ConvertOutputDirectory = SettingsService.ConvertOutputDirectory;
-                // v1.2.2 功能（2026-11-13）：本批询问选定的目录优先，未询问/未选定则用设置页默认目录
-                _options.PrintoutDirectory = _printoutDirThisRun ?? SettingsService.PrintoutDirectory;
 
-                var printerObj = new BatchPrinter(_lastPrinter, _options, line => AppendLog(line), done =>
+                var printerObj = new BatchPrinter(printer, options, line => AppendLog(line), done =>
                     // 修整6（V4.4）：整个打印项目一条进度——分子 = 停止前已完成(_progressBase) + 本轮已完成
                     // 修整20（五批）：同一个 done 值也喂给进度文本（条与「第 X / N 个」永远同一个分子）
                     Dispatcher.BeginInvoke(new Action(() =>
@@ -311,6 +449,8 @@ namespace BatchPrintCN
                     })), askPwd);
                 printerObj.ConverterEngine = SettingsService.ConverterEngine == ConverterEngine.MiniPdf ? "minipdf"
                     : SettingsService.ConverterEngine == ConverterEngine.Com ? "com" : "auto";   // F1 引擎偏好（auto 自动检测）
+                printerObj.BatchToken = batch.SpoolToken;   // D（V15）：队列作业归属标识，停止时只撤回本批次作业
+                printerObj.CancelProbe = () => _stopRequested;   // 线程刚启动，尚未绑定 _activePrinter 时也能收到停止。
                 printerObj.Progress = OnPrintProgress;   // V4.2.3 G2：结构化进度回调（行状态/重试/失败原因）
                 _activePrinter = printerObj;
                 // 修整19（V4.4 五批）：Run 抛异常也必须走收尾——否则打印中的锁定态（SetControlsBusy(true)）
@@ -333,8 +473,10 @@ namespace BatchPrintCN
             });
             _worker.SetApartmentState(ApartmentState.STA);
             _worker.IsBackground = true;
-            _worker.Start();
+            try { _worker.Start(); }
+            catch { _runningBatch = null; throw; }
             StartQueuePolling();   // F4：worker 运行期间轮询打印机队列实时状态
+            return true;
         }
 
         // F4：队列实时状态轮询（每 2 秒查当前打印任务的队列状态，补充失败/阻塞原因）
@@ -373,45 +515,156 @@ namespace BatchPrintCN
             if (row == null) return;
             string printer = (PrinterBox.Text ?? "").Trim();
             if (printer.Length == 0 || printer == L("s.MsgNoPrinter")) { MessageBox.Show(this, L("s.MsgNoPrinter"), L("s.Warning"), MessageBoxButton.OK, MessageBoxImage.Warning); return; }
-            _lastPrinter = printer;
-            _lastError = null;
-            MergeOverrides(new List<RowVm> { row });   // 断言盲区①：重试与开始/续打共用同一段合并（唯一真相）
-            _records = _records ?? new List<PrintRecord>();
-            SetControlsBusy(true);
-            Progress.Minimum = 0;
-            Progress.Maximum = 1;
-            Progress.Value = 0;
-            // 修整20：重试＝单文件的一轮（N=1），耗时样本沿用（不清零，预估才有底子）
-            _progressTotal = 1; _progressBase = 0; _progDoneRun = 0; _curFileStart = null;
-            UpdateProgressText();
-            StatusText.Text = L("s.StatusPrinting").Replace("{0}", "1");
-            StartWorker(new List<PrintJob> { row.Job });        }
+            PrintBatch batch = _batches.TryReserve(printer, false);
+            if (batch == null) return;
+            bool handedOff = false;
+            try
+            {
+                _lastError = null;
+                // D（V16）：保存暂停中的待办与进度基线，重试收尾时恢复；单项结果不覆盖剩余队列。
+                bool hasPaused = _remaining != null && _remaining.Count > 0;
+                _retrySavedRemaining = hasPaused ? new List<RowVm>(_remaining) : null;
+                _retryRow = row;
+                _retrySavedProgressTotal = _progressTotal;
+                _retrySavedProgressBase = _progressBase;
+                MergeOverrides(new List<RowVm> { row });   // 断言盲区①：重试与开始/续打共用同一段合并（唯一真相）
+                if (!IsPrintableRow(row, _options, out PagePlanResult retryPlan))
+                {
+                    string reason = retryPlan != null && retryPlan.Status == PagePlanStatus.EmptyRangeInvalid
+                        ? L("s.StatusNoPrintable") : L("s.StatusNoPrintableFiltered");
+                    row.SetStatus(reason, false, RowStatusKind.RangeInvalid);
+                    AppendLog(L("s.LogNoPrintable").Replace("{0}", row.Name));
+                    return;
+                }
+                var jobs = new List<PrintJob> { row.Job };
+                if (!_batches.TrySeal(batch, SnapshotBatchOptions(), jobs)) return;
+                _lastPrinter = printer;
+                _records = _records ?? new List<PrintRecord>();
+                SetControlsBusy(true);
+                Progress.Minimum = 0;
+                Progress.Maximum = 1;
+                Progress.Value = 0;
+                // 修整20：重试＝单文件的一轮（N=1），耗时样本沿用（不清零，预估才有底子）
+                _progressTotal = 1; _progressBase = 0; _progDoneRun = 0; _curFileStart = null;
+                UpdateProgressText();
+                StatusText.Text = L("s.StatusPrinting").Replace("{0}", "1");
+                handedOff = StartWorker(batch);
+            }
+            catch (Exception ex)
+            {
+                AppendLog(L("s.Error") + ": " + ex.Message);
+                try { if (_printBusy) SetControlsBusy(false); } catch { }
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    _batches.Release(batch);
+                    _retrySavedRemaining = null;
+                    _retryRow = null;
+                }
+            }
+        }
 
         private void OnStop(object sender, RoutedEventArgs e)
         {
             // 卫生项③停止竞态：仅当 worker 仍在运行才执行取消（防任务已结束的残留点击）
             if (_worker == null || !_worker.IsAlive) return;
+            _stopRequested = true;
             if (_activePrinter != null) _activePrinter.CancelRequested = true;
-            // R2：尽量取消打印机队列中尚未打印的任务，立即停住
+            // D（V14/V15）：停止请求贯穿转换/分页渲染/提交；队列侧只撤回带本批次归属标识的作业，
+            // 其他批次、其他应用同名作业和无标识作业一律保留，归属不可靠时如实提示人工核对。
+            PrintBatch batch = _runningBatch;
+            if (batch == null)
+            {
+                AppendLog(L("s.LogStopQueueUnconfirmed"));
+                BtnStop.IsEnabled = false;
+                StatusText.Text = L("s.StatusStopping");
+                return;
+            }
             try
             {
-                int cancelled = PrinterQueue.CancelAllJobs(_lastPrinter);
-                if (cancelled > 0) AppendLog(L("s.LogQueueCancelled").Replace("{0}", cancelled.ToString()));
+                QueueCancelResult cr = PrinterQueue.CancelOwnedJobs(batch.Printer, batch.SpoolToken);
+                _queueCancellation = cr;
+                if (cr.CancelledCount > 0)
+                    AppendLog(L("s.LogQueueCancelledOwned").Replace("{0}", cr.CancelledCount.ToString()));
+                bool uncertain = !cr.OwnershipReliable || cr.KeptUnknownIds.Count > 0;
+                if (uncertain)
+                {
+                    AppendLog(L("s.LogStopQueueUnconfirmed")
+                        + (string.IsNullOrWhiteSpace(cr.Note) ? "" : "（" + cr.Note + "）"));
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppendLog(L("s.LogStopQueueUnconfirmed") + "：" + ex.Message);
+            }
             BtnStop.IsEnabled = false;
             StatusText.Text = L("s.StatusStopping");
+        }
+
+        /// <summary>撤回可能晚于最后一次分页回调，结果写入历史和监视归档前再核对一次。</summary>
+        internal static void ReviewStoppedBatch(PrintBatch batch, PrintRunResult result, QueueCancelResult cancellation)
+        {
+            if (batch == null || result == null || result.Ok == 0) return;
+            // 监视任务停止后不再移动原件。手动批次只有在明确没有撤回或不明作业时才保留此前的成功状态。
+            if (!batch.IsWatch && cancellation != null && cancellation.OwnershipReliable
+                && cancellation.CancelledCount == 0 && cancellation.KeptUnknownIds.Count == 0) return;
+            // 队列标识只能定位到批次。Run 按原顺序为每个已处理的文件追加一条记录，不能用同名文件猜归属。
+            for (int i = 0; i < result.Records.Count && i < batch.Jobs.Count; i++)
+            {
+                PrintRecord record = result.Records[i];
+                if (!record.Success) continue;
+                record.Success = false;
+                record.Outcome = PrintRecordOutcome.Partial;
+                result.Ok--;
+                result.PendingReview.Add(batch.Jobs[i]);
+            }
         }
 
         private void FinishPrint(PrintRunResult result)
         {
             StopQueuePolling();   // F4：停止队列轮询
             _activePrinter = null;
+            PrintBatch finished = _runningBatch;
+            _runningBatch = null;
+            if (_stopRequested) ReviewStoppedBatch(finished, result, _queueCancellation);
             if (_records == null) _records = new List<PrintRecord>();
             _records.AddRange(result.Records);
+            NotifyActiveWatchTask(result);   // 监视批次：仅明确提交成功才允许归档；失败/取消/不明分别显示且不归档
+            _batches.Release(finished);      // C（V13）：本批收尾（含暂停）释放执行权，后续手动/监视批次可重新获取
+
+            // D（V16）：可能已部分提交的当前文件单列「待核对」，不进入 _remaining，自动续打不会整份重打。
+            var pending = new HashSet<PrintJob>(result.PendingReview ?? new List<PrintJob>());
+            foreach (RowVm r in _rows)
+            {
+                if (!pending.Contains(r.Job)) continue;
+                r.SetStatus(L("s.StatusPendingReview"), true, RowStatusKind.PendingReview);
+                AppendLog(L("s.LogPendingReview").Replace("{0}", r.Name));
+            }
+
             // 修整1/B-1（V4.4）：剩余任务改存"行"（job 只是那一刻的快照），续打时按各行当前参数重新合并
             var rem = new HashSet<PrintJob>(result.Remaining ?? new List<PrintJob>());
-            _remaining = _rows.Where(r => rem.Contains(r.Job)).ToList();
+            List<RowVm> newRemaining = _rows.Where(r => rem.Contains(r.Job)).ToList();
+
+            // D（V16）：单项重试不覆盖暂停中的剩余队列——恢复原待办，并合并本次重试仍未提交的行。
+            if (_retryRow != null)
+            {
+                RowVm target = _retryRow;
+                _retryRow = null;
+                var saved = _retrySavedRemaining;
+                int savedTotal = _retrySavedProgressTotal;
+                int savedBase = _retrySavedProgressBase;
+                _retrySavedRemaining = null;
+                if (saved != null)
+                {
+                    _remaining = MergeRetryRemaining(saved, target, newRemaining);
+                    _progressTotal = savedTotal;
+                    _progressBase = savedBase;
+                }
+                else _remaining = newRemaining;
+            }
+            else _remaining = newRemaining;
 
             // F2：历史入库（SQLite，循环写入每条记录）
             try { foreach (PrintRecord r in result.Records) SqliteStore.InsertHistory(r); }
@@ -448,10 +701,31 @@ namespace BatchPrintCN
                 if (!string.IsNullOrWhiteSpace(_lastError)) msg += "\n" + _lastError;
                 ToastAlert.ShowError(msg, this);
             }
+            else if (pending.Count > 0)
+            {
+                ToastAlert.ShowError(L("s.ToastPendingReview").Replace("{0}", pending.Count.ToString()), this);
+            }
             else
             {
                 ToastAlert.ShowSuccess(L("s.ToastSuccess") + " " + L("s.ToastSuccessCount").Replace("{0}", result.Ok.ToString()), this);
             }
+        }
+
+        /// <summary>D（V16）：单项重试收尾时合并剩余队列——保留原待办（去掉本次重试目标），再并入本次仍未提交的行，去重且保序。</summary>
+        internal static List<RowVm> MergeRetryRemaining(List<RowVm> saved, RowVm retryTarget, List<RowVm> newRemaining)
+        {
+            var merged = new List<RowVm>();
+            if (saved != null)
+            {
+                foreach (RowVm r in saved)
+                    if (r != null && !ReferenceEquals(r, retryTarget) && !merged.Contains(r)) merged.Add(r);
+            }
+            if (newRemaining != null)
+            {
+                foreach (RowVm r in newRemaining)
+                    if (r != null && !merged.Contains(r)) merged.Add(r);
+            }
+            return merged;
         }
 
         private void ExportReport(List<PrintRecord> records)
@@ -462,9 +736,22 @@ namespace BatchPrintCN
                 Directory.CreateDirectory(dir);
                 string file = Path.Combine(dir, "打印统计-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".csv");
                 var sb = new StringBuilder();
-                sb.AppendLine("文件名,后缀,份数,页数,状态,时间,打印机,引擎");
+                sb.AppendLine("文件名,后缀,源页数,选中页数,每面版数,份数,预计每份面数,预计总面数(估算),状态,时间,打印机,引擎");
                 foreach (var r in records)
-                    sb.AppendLine(string.Join(",", EscapeCsv(r.Name), EscapeCsv(r.Ext), r.Copies.ToString(), r.Pages.ToString(), r.Success ? "成功" : "失败", r.Time.ToString("yyyy-MM-dd HH:mm:ss"), EscapeCsv(r.Printer), EscapeCsv(r.Engine ?? "-")));
+                {
+                    int src = r.SourcePages > 0 ? r.SourcePages : r.Pages;
+                    string state = r.Outcome == PrintRecordOutcome.Partial ? "部分提交待核对"
+                        : r.Outcome == PrintRecordOutcome.Cancelled ? "已停止未提交"
+                        : (r.Success ? "成功" : "失败");
+                    sb.AppendLine(string.Join(",",
+                        EscapeCsv(r.Name), EscapeCsv(r.Ext), src.ToString(),
+                        r.SelectedPages > 0 ? r.SelectedPages.ToString() : "",
+                        r.PagesPerSheet > 0 ? r.PagesPerSheet.ToString() : "",
+                        r.Copies.ToString(),
+                        r.EstimatedSidesPerCopy > 0 ? r.EstimatedSidesPerCopy.ToString() : "",
+                        r.EstimatedTotalSides > 0 ? r.EstimatedTotalSides.ToString() : "",
+                        state, r.Time.ToString("yyyy-MM-dd HH:mm:ss"), EscapeCsv(r.Printer), EscapeCsv(r.Engine ?? "-")));
+                }
                 File.WriteAllText(file, sb.ToString(), new UTF8Encoding(true));
                 AppendLog(L("s.LogReportSaved") + file);
                 ToastAlert.ShowSuccess(L("s.ToastReportSaved") + " " + file, this);

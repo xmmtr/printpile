@@ -131,10 +131,12 @@ namespace BatchPrintCN
             RefreshEnable();
         }
 
-        /// <summary>草稿 → 覆盖对象（B-6：缩放模式不是"自定义百分比"时不带孤立百分比）。</summary>
+        /// <summary>草稿 → 覆盖对象（B-6：缩放模式不是"自定义百分比"时不带孤立百分比）。
+        /// E（V20）：参数卡不暴露的方向、份数、页码范围沿用原覆盖对象里的值，不因只改双面而丢失。</summary>
         internal PerFileOverride Draft()
         {
             bool customPercent = RdScaleBox.SelectedIndex == (int)ScaleMode.Custom + 1;
+            PerFileOverride prev = _row != null ? _row.Override : null;
             var o = new PerFileOverride
             {
                 Duplex = RdDuplexBox.SelectedIndex >= 1 ? (DuplexMode)(RdDuplexBox.SelectedIndex - 1) : (DuplexMode?)null,
@@ -143,18 +145,32 @@ namespace BatchPrintCN
                 PaperDisplayName = RdPaperBox.SelectedIndex >= 1 ? PaperNames[RdPaperBox.SelectedIndex - 1] : null,
                 Scale = RdScaleBox.SelectedIndex >= 1 ? (ScaleMode)(RdScaleBox.SelectedIndex - 1) : (ScaleMode?)null,
                 ScalePercent = customPercent ? PercentOf(RdScalePctBox.Value) : (int?)null,
+                Orientation = prev != null ? prev.Orientation : (OrientationMode?)null,
                 PagesPerSheet = RdPagesBox.SelectedIndex >= 1 ? PagesValues[RdPagesBox.SelectedIndex - 1] : (int?)null,
                 Booklet = RdBookletBox.SelectedIndex == 1 ? true : RdBookletBox.SelectedIndex == 2 ? false : (bool?)null,
                 PageParity = RdParityBox.SelectedIndex >= 1 ? (PageParityMode)(RdParityBox.SelectedIndex - 1) : (PageParityMode?)null,
-                PaperSourceOverride = SourceFrom(RdSourceBox.SelectedIndex, RdSourceBox)
+                PaperSourceOverride = SourceFrom(RdSourceBox.SelectedIndex, RdSourceBox),
+                Copies = prev != null ? prev.Copies : (int?)null,
+                PageRange = prev != null ? prev.PageRange : null
             };
-            return o;
+            return CarryUnexposedFields(o, prev);
         }
 
         private static int? PercentOf(double? v)
         {
             if (!v.HasValue) return null;
             return Math.Max(1, Math.Min(400, (int)Math.Round(v.Value)));
+        }
+
+        /// <summary>E（V20）：参数卡不暴露的字段（方向/份数/页码范围）从原覆盖对象保留，未显式修改不丢失。</summary>
+        internal static PerFileOverride CarryUnexposedFields(PerFileOverride draft, PerFileOverride prev)
+        {
+            if (draft == null) draft = new PerFileOverride();
+            if (prev == null) return draft;
+            if (!draft.Orientation.HasValue) draft.Orientation = prev.Orientation;
+            if (!draft.Copies.HasValue) draft.Copies = prev.Copies;
+            if (string.IsNullOrWhiteSpace(draft.PageRange)) draft.PageRange = prev.PageRange;
+            return draft;
         }
 
         /// <summary>联动可用性：小册子开启（本行选"开"，或跟随且全局已开）时版数/奇偶置灰；

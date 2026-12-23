@@ -36,7 +36,7 @@ namespace BatchPrintCN
         {
             if (OfficeComPrinter.CanHandle(job))
             {
-                var (ok, pages) = OfficeComPrinter.TryPrint(job, _printer, E, () => CancelRequested, _log, ConverterEngine);   // F5（V4.4）：传本文件生效参数
+                var (ok, pages) = OfficeComPrinter.TryPrint(job, _printer, E, () => StopRequested, _log, ConverterEngine, BatchToken);   // F5（V4.4）：传本文件生效参数
                 if (ok)
                 {
                     _log("已通过静默转 PDF 无感打印（引擎：" + ActualEngine(job) + "；双面/黑白/纸张/缩放/份数均已生效）。");

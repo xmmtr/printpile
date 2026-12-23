@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: 软件版本
-      description: 设置/关于页显示的版本号
-      placeholder: 例如 1.2.1 或 Win7 1.3.0
+      description: 关于页版本号或源码提交号。构建问题请附 dotnet --version 和完整命令
+      placeholder: 例如 1.2.2 或 Win7 1.3.1
     validations:
       required: true
   - type: input
@@ -58,7 +58,7 @@ body:
     id: logs
     attributes:
       label: 日志
-      description: 程序目录下 logs\ 中的相关日志；含真实文件名/客户信息请先打码
+      description: 从关于页打开日志目录。贴出相关片段前请隐藏用户名、路径、打印机名和客户信息
       render: text
     validations:
       required: false

@@ -7,6 +7,8 @@
 <!-- 列出你实际跑过的构建/自检/手工验证步骤与结果 -->
 
 - [ ] `dotnet build BatchPrintCN.sln -c Release` 通过
+- [ ] `dotnet test BatchPrintCN.sln -c Release --no-build` 发现并通过测试，已附执行数和跳过数
+- [ ] 涉及转换进程或发布布局时，已运行 `./build.ps1 -Publish` 并验证转换
 - [ ] 涉及主程序行为时，已运行对应自检
 - [ ] 手工验证路径：……
 

@@ -335,13 +335,13 @@ namespace BatchPrintCN
             var pRange = PreviewWindow.PagesToShow(4, "1,3", opt);
             var pOdd = PreviewWindow.PagesToShow(4, "", new PrintOptions { PageParity = PageParityMode.Odd });
             var pBad = PreviewWindow.PagesToShow(4, "99", opt);
-            // v1.2.2 修（2026-11-08 拍板）：引擎对"解析为空的范围"改抛 RangeInvalidException 记失败（不再回退打全部）；
-            // 预览 PagesToShow 的 catch 只作展示层降级仍照全部页显示，断言数值不变，仅修准这两行描述文案。
+            // E（V17）：统一走 PrintPlan.Resolve——范围全无效不再“按全部页”伪显示，PagesToShow 返回空表，
+            // 预览窗口另行标明“仅浏览原文，本文件没有可打印页”。
             sb.AppendLine("— 页序联动：全部=" + string.Join(",", pAll.ToArray()) + " 范围 1,3=" + string.Join(",", pRange.ToArray())
-                + " 仅奇数=" + string.Join(",", pOdd.ToArray()) + " 范围全无效=" + string.Join(",", pBad.ToArray()) + "（引擎已改失败记账，预览此处仍按全部页作展示层降级）");
-            Check(bad, "改3 预览只显示\"将会打印\"的页：无范围全显、范围 1,3 只显两页、仅奇数页只显 1/3、范围全无效时预览按展示层降级显全部（引擎侧 v1.2.2 起记失败）",
+                + " 仅奇数=" + string.Join(",", pOdd.ToArray()) + " 范围全无效=" + string.Join(",", pBad.ToArray()) + "（统一解析：无可打印页返回空表）");
+            Check(bad, "改3 预览只显示\"将会打印\"的页：无范围全显、范围 1,3 只显两页、仅奇数页只显 1/3、范围全无效时不显示任何可打印页（E：统一解析）",
                 pAll.Count == 4 && pRange.Count == 2 && pRange[0] == 0 && pRange[1] == 2
-                && pOdd.Count == 2 && pOdd[0] == 0 && pOdd[1] == 2 && pBad.Count == 4);
+                && pOdd.Count == 2 && pOdd[0] == 0 && pOdd[1] == 2 && pBad.Count == 0);
 
             // 超界标注数值与改1 同源（毫米算，不靠渲染）
             var rep = PageOverflowScanner.Scan(near).Pages[0];
@@ -410,11 +410,10 @@ namespace BatchPrintCN
             eRange.Text = "1-2";
             pv.PvCommitTextForTest();
             PumpToLoaded();
-            int ovCopies = row.Override != null && row.Override.Copies.HasValue ? row.Override.Copies.Value : -1;
-            string ovRange = row.Override != null && row.Override.PageRange != null ? row.Override.PageRange : "";
-            sb.AppendLine("— 57 号·B 改份数＋范围：覆盖份数=" + ovCopies + " 覆盖范围=\"" + ovRange + "\" 摘要行=" + pv.ChipsText);
-            Check(bad, "57 号·B 份数/范围写进同一个覆盖对象（3 份＋范围 1-2），摘要行的份数段与范围段同步改口",
-                ovCopies == 3 && ovRange == "1-2"
+            // E（V19/V20）：预览改份数/范围同步写列表两列（唯一真相），不再塞进旧覆盖字段。
+            sb.AppendLine("— 57 号·B 改份数＋范围：列表份数=" + row.Copies + " 列表范围=\"" + row.RangeText + "\" 生效=" + row.EffectiveCopies + "/" + row.EffectiveRangeText + " 摘要行=" + pv.ChipsText);
+            Check(bad, "57 号·B 份数/范围同步写列表列（3 份＋范围 1-2）并即时生效，摘要行同步改口",
+                row.Copies == "3" && row.RangeText == "1-2" && row.EffectiveCopies == 3 && row.EffectiveRangeText == "1-2"
                 && pv.ChipsText.Contains("3 份") && pv.ChipsText.Contains("页（按范围/奇偶）"));
 
             // ③ 预览联动：改范围真的重算页序与缩略图（四页文档选 1,3 → 只显两页，与打印同一份 PagesToShow 口径）
@@ -435,10 +434,27 @@ namespace BatchPrintCN
                 pagesBefore == 4 && pv4.Pages.Count == 2 && pv4.Pages[0] == 0 && pv4.Pages[1] == 2
                 && pv4.Thumbs.Items.Count == 2 && pv4.ChipsText.Contains("2 页（按范围/奇偶）"));
 
+            // 非模态预览保持打开时，列表新改的份数/范围不能被预览里的双面操作覆盖。
+            row4.Copies = "120";
+            row4.RangeText = "2-3";
+            ((ComboBox)pv4.PvEditorsForTest[0]).SelectedIndex = (int)DuplexMode.LongEdge + 1;
+            w.MergeOverrides(new List<RowVm> { row4 });
+            Check(bad, "预览改双面保留列表新设的 120 份、第 2–3 页，预览与待提交任务一致",
+                row4.Copies == "120" && row4.RangeText == "2-3" && job4.Copies == 120 && job4.RangeText == "2-3"
+                && ((TextBox)pv4.PvEditorsForTest[5]).Text == "120" && r4.Text == "2-3"
+                && pv4.Pages.SequenceEqual(new[] { 1, 2 }) && pv4.ChipsText.Contains("120 份"));
+            ((TextBox)pv4.PvEditorsForTest[5]).Text = "1000";
+            pv4.PvCommitTextForTest();
+            w.MergeOverrides(new List<RowVm> { row4 });
+            Check(bad, "预览份数按打印引擎上限 999 规范化，保留第 2–3 页",
+                row4.Copies == "999" && job4.Copies == 999 && job4.RangeText == "2-3"
+                && pv4.ChipsText.Contains("999 份"));
+
             // ④ 重置为跟随全局：丢弃该行覆盖，页序/摘要/控件三处同时回到跟随全局
             pv4.PvResetForTest.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             PumpToLoaded();
             bool cleared = row4.Override == null && !row4.IsCustom && pv4.Pages.Count == 4
+                && row4.Copies == "1" && row4.RangeText == ""
                 && ((System.Windows.Controls.ComboBox)pv4.PvEditorsForTest[0]).SelectedIndex == 0
                 && pv4.ChipsText.Contains("全部（4 页）");
             sb.AppendLine("— 57 号·B 重置：行覆盖=" + (row4.Override == null ? "null（回到跟随全局）" : "仍有值！")

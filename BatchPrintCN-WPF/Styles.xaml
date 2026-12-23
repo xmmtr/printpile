@@ -208,6 +208,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
             <DataTrigger Binding="{Binding StatusKind}" Value="{x:Static local:RowStatusKind.ContentOverflow}">
                 <Setter Property="Foreground" Value="{DynamicResource StatusWarnTextBrush}"/>
             </DataTrigger>
+            <!-- D（V16）：停止时可能已部分提交＝黄（待核对，不自动整份重打） -->
+            <DataTrigger Binding="{Binding StatusKind}" Value="{x:Static local:RowStatusKind.PendingReview}">
+                <Setter Property="Foreground" Value="{DynamicResource StatusWarnTextBrush}"/>
+            </DataTrigger>
         </Style.Triggers>
     </Style>
 

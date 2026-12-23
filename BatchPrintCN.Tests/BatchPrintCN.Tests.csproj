@@ -1,0 +1,47 @@
+<!--
+This file is part of PrintPile (https://printpile.cn).
+
+Copyright (C) 2026 the PrintPile developers
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- v1.2.2 技术债清理·测试补全（2026-11-08）：xUnit 测试工程（双轨测试之「命令行轨」）。
+       与应用内四项自检（selftest/formtest/dialogtest/themetest，UI 与整机链路门禁）互补：
+       这里收 Core 纯逻辑模块与 WPF 侧可脱离 UI 线程测试的类，可以进 CI/失败循环快速跑。
+       口径：本工程只加不改产品行为；测试发现的缺陷修在产品工程里，不在测试里绕。 -->
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>BatchPrintCN.Tests</AssemblyName>
+    <RootNamespace>BatchPrintCN.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <!-- 继承 Directory.Build.props 的警告即失败；测试代码同样不允许带警告进仓。 -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BatchPrintCN.Core\BatchPrintCN.Core.csproj" />
+    <ProjectReference Include="..\BatchPrintCN-WPF\BatchPrintCN-WPF.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>

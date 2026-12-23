@@ -86,6 +86,23 @@ namespace BatchPrintCN
         /// <summary>「已完成」子文件夹名（打印后动作唯一落点；<b>本功能不删除任何用户文件</b>，移动失败就原地保留并告警）。</summary>
         public const string DoneFolderName = "已完成";
 
+        /// <summary>
+        /// 路径是否位于规则目录的「已完成」归档区内（含其下更深层）。实时事件与异常重扫都必须排除归档区：
+        /// 否则开启「含子文件夹」时，把已提交文件移入「已完成」会被当成新文件再次接单。
+        /// </summary>
+        internal static bool IsInsideDoneFolder(string ruleFolder, string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(ruleFolder) || string.IsNullOrWhiteSpace(path)) return false;
+                string done = Path.GetFullPath(Path.Combine(ruleFolder.Trim(), DoneFolderName)).TrimEnd('\\', '/');
+                string p = Path.GetFullPath(path.Trim()).TrimEnd('\\', '/');
+                return string.Equals(p, done, StringComparison.OrdinalIgnoreCase)
+                    || p.StartsWith(done + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         /// <summary>稳定性判定：文件大小连续两次采样不变、且静默这么久（毫秒）以上，才算"写完"。</summary>
         public const int QuietMilliseconds = 700;
 

@@ -107,7 +107,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
     <sys:String x:Key="s.StatusReady">Ready ({0} file(s) in list)</sys:String>
     <sys:String x:Key="s.StatusPrinting">Printing… ({0} file(s))</sys:String>
-    <sys:String x:Key="s.StatusStopping">Stopping… (stops after current file)</sys:String>
+    <sys:String x:Key="s.StatusStopping">Stopping… (halts at next safe point; check any already submitted output)</sys:String>
     <sys:String x:Key="s.StatusDone">Done: {0} succeeded, {1} failed</sys:String>
 
     <sys:String x:Key="s.MsgNoFiles">Please add files to print first.</sys:String>
@@ -146,7 +146,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.AboutTitle">About</sys:String>
     <sys:String x:Key="s.AboutVersion">Version</sys:String>
     <sys:String x:Key="s.AboutIndependent">This tool is an independently developed Chinese Windows batch printing utility with no code/resource reuse from Radixile PrintPool.</sys:String>
-    <sys:String x:Key="s.AboutPrivacy">Privacy: prints locally only; no network access, no document content is uploaded.</sys:String>
+    <sys:String x:Key="s.AboutPrivacy">Privacy: prints locally only; no document content is uploaded. Diagnostic logs are never sent by default and are only uploaded (redacted) after explicit confirmation in this action.</sys:String>
     <sys:String x:Key="s.AboutLogs">Log location</sys:String>
     <sys:String x:Key="s.AboutOpenLog">Open Log Folder</sys:String>
 
@@ -293,7 +293,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
     <!-- ===== V4.9-2：问题反馈（字段与限频＝客户端契约 §2.8；文档内容永不上传） ===== -->
     <sys:String x:Key="s.FbEntryTitle">Send feedback</sys:String>
-    <sys:String x:Key="s.FbEntryDesc">Tell us on the website feedback page; this button also copies the log folder path to your clipboard so you can attach a log. Printed document content is never uploaded</sys:String>
+    <sys:String x:Key="s.FbEntryDesc">Open the feedback website and try to copy the log folder path. Logs are off by default. Feedback never includes your print documents.</sys:String>
     <sys:String x:Key="s.FbEntryBtn">Open website</sys:String>
 
     <!-- ===== V4.9 in-version polish (page-range feedback, fixed row height): pages column / focus bubble / hover tip / status warning =====
@@ -304,13 +304,13 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.RangeBadShort">invalid</sys:String>
     <sys:String x:Key="s.RangeTipOkFmt">✓ Prints pages {0} - {1} of {2} pages</sys:String>
     <sys:String x:Key="s.RangeTipPartialFmt">⚠ {0} pages print (pages {1}); {2} page numbers are out of range and were ignored</sys:String>
-    <sys:String x:Key="s.RangeTipBadFmt">✗ No valid page number - all {0} pages will print</sys:String>
+    <sys:String x:Key="s.RangeTipBadFmt">✗ No valid page number (source has {0} pages); nothing printable, file will not be submitted</sys:String>
     <sys:String x:Key="s.RangeTipUnknownOkFmt">✓ Format is fine (pages {0}); the page total is only known after the conversion at print time</sys:String>
-    <sys:String x:Key="s.RangeTipUnknownBad">✗ No valid page number - all pages will print</sys:String>
+    <sys:String x:Key="s.RangeTipUnknownBad">✗ No valid page number; nothing will be printable after conversion either</sys:String>
     <sys:String x:Key="s.RangeTipEmptyFmt">No page range - all {0} pages print</sys:String>
     <sys:String x:Key="s.RangeTipEmptyUnknown">No page range - all pages print (the total is known after conversion)</sys:String>
     <sys:String x:Key="s.RangeTipFullWidth">Full-width digits were accepted automatically</sys:String>
-    <sys:String x:Key="s.StatusRangeInvalidFmt">⚠ Range ignored - printed all {0} pages</sys:String>
+    <sys:String x:Key="s.StatusRangeInvalidFmt">⚠ Invalid range ({0} source pages): nothing printable</sys:String>
     <sys:String x:Key="s.LogRangeIgnored">Ignored {0} out-of-range page number(s)</sys:String>
 
     <!-- ===== V4.9 版本内修整第二批（41 号：托盘 + 单实例 + 反馈跳官网 + 设置页/关于页精简）=====
@@ -386,7 +386,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.PvEdgeBottom">bottom edge</sys:String>
     <sys:String x:Key="s.PvOverflowLegend">Red hatching = outside the printable area; this part is cropped when printed as is</sys:String>
     <sys:String x:Key="s.PvRenderFailed">This page could not be rendered</sys:String>
-    <sys:String x:Key="s.PvNoPages">Nothing to preview (the page range has no valid page number)</sys:String>
+    <sys:String x:Key="s.PvNoPages">Nothing to print (browsing source only; this file has no printable pages)</sys:String>
     <sys:String x:Key="s.PvConvertingHint">Building the PDF with the same converter the print job uses (first preview takes a moment)…</sys:String>
     <sys:String x:Key="s.PvQueuedFmt">Added to the print queue after preview: {0}</sys:String>
     <sys:String x:Key="s.PvScanFailedFmt">Layout check did not run: {0} - that does not mean nothing overflows</sys:String>
@@ -425,10 +425,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.UpBtnFolder">Open folder</sys:String>
     <sys:String x:Key="s.UpOpening">Opening installer…</sys:String>
     <!-- ===== 52 号令·返修③（2026-10-06）：反馈自动打包日志（中英逐枚成对） ===== -->
-    <sys:String x:Key="s.FbAutoLogsTitle">Automatically attach logs with feedback</sys:String>
-    <sys:String x:Key="s.FbAutoLogsDesc">Logs may include printed file names and other local info, for troubleshooting only. Uncheck to skip the auto upload.</sys:String>
-    <sys:String x:Key="s.FbLogPackSent">A log package was attached automatically (it will be linked to your feedback once submitted).</sys:String>
-    <sys:String x:Key="s.FbLogPackFailedFmt">The log package could not be uploaded ({0}); you can still attach log files manually on the feedback page.</sys:String>
+    <sys:String x:Key="s.FbAutoLogsTitle">Attach diagnostic logs (preview &amp; confirm before sending)</sys:String>
+    <sys:String x:Key="s.FbAutoLogsDesc">Review the file list and sample before each upload. Logs are sent once per confirmation. Automatic redaction may miss file names, paths or printer names.</sys:String>
+    <sys:String x:Key="s.FbLogPackSent">A redacted log package is attached (sent once after confirmation; linked to your feedback when submitted).</sys:String>
+    <sys:String x:Key="s.FbLogPackFailedFmt">The log package could not be uploaded ({0}); it will not be retried in this action, and you can still fill in the feedback page.</sys:String>
     <sys:String x:Key="s.HistoryLimitUnlimited">All</sys:String>
     <sys:String x:Key="s.HistoryCapHint">(showing the latest 200 rows; older records are kept - switch the tier to "No limit" to see all)</sys:String>
     <!-- ===== 52 号令·步骤 4（2026-10-06）：主题引擎（中英逐枚成对） ===== -->
@@ -488,9 +488,9 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.WatchDlgBadTime">Write the hours as 24-hour HH:mm (for example 09:00 and 18:00), or tick "Print all day".</sys:String>
     <sys:String x:Key="s.WatchDlgPrinter">Target printer</sys:String>
     <sys:String x:Key="s.WatchDlgTemplate">Print template</sys:String>
-    <sys:String x:Key="s.WatchDlgAction">After printing</sys:String>
-    <sys:String x:Key="s.WatchDlgMoveLabel">Move into a "Done" subfolder</sys:String>
-    <sys:String x:Key="s.WatchDlgActionHint">This feature never deletes a file; if the move fails the file stays where it is and a note is logged.</sys:String>
+    <sys:String x:Key="s.WatchDlgAction">After submitting</sys:String>
+    <sys:String x:Key="s.WatchDlgMoveLabel">Move into a "Done" subfolder after a successful submit</sys:String>
+    <sys:String x:Key="s.WatchDlgActionHint">This feature never deletes a file. Archiving is based on a successful submit to the print queue (not device paper confirmation); if the move fails the file stays where it is and a note is logged.</sys:String>
     <!-- Order 72: folder protection and runtime notes (never print a half-written file, never delete; 10 keys paired) -->
     <sys:String x:Key="s.WatchErrEmpty">Choose the folder to watch first.</sys:String>
     <sys:String x:Key="s.WatchErrMissing">That folder cannot be opened or no longer exists - please choose again.</sys:String>
@@ -500,8 +500,11 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.WatchUnnamed">Unnamed</sys:String>
     <sys:String x:Key="s.WatchNoPrinter">No printer available, this file was not printed</sys:String>
     <sys:String x:Key="s.WatchFollowGlobal">current settings</sys:String>
-    <sys:String x:Key="s.WatchLogFired">Watched folder ({1}): {0} -> printed to {3} ({2})</sys:String>
+    <sys:String x:Key="s.WatchLogFired">Watched folder ({1}): {0} -> submitted to {3} ({2})</sys:String>
     <sys:String x:Key="s.WatchFireFailed">Watch rule could not queue the file: </sys:String>
+    <sys:String x:Key="s.WatchPrintFailed">Watched print did not succeed: {0} (not archived)</sys:String>
+    <sys:String x:Key="s.WatchPrintCancelled">Watched print was cancelled or stopped: {0} (not archived)</sys:String>
+    <sys:String x:Key="s.WatchPrintUnknown">Watch print result unknown: {0} (not archived - please check)</sys:String>
     <!-- ===== Order 73 (V1.2.0, D-36 supersedes D-24): fully free & open under GNU GPLv3 - the code/signing,
          time-limited evaluation and feature caps are removed; 41 paired zh/en keys retired. The 6 keys below are new. ===== -->
     <sys:String x:Key="s.AboutLicenseLine">This software is open source under GNU GPLv3 and every feature is free; the full licence text ships in licenses\LICENSE.</sys:String>
@@ -525,4 +528,46 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.PsSumBooklet">booklet</sys:String>
     <sys:String x:Key="s.PsSumPreview">preview</sys:String>
     <sys:String x:Key="s.PsSumSourceFmt">tray: {0}</sys:String>
+
+    <sys:String x:Key="s.StatusPendingReview">Needs review (may be partly submitted)</sys:String>
+    <sys:String x:Key="s.LogPendingReview">Partly submitted, needs review: {0} (not auto-resumed; check and retry manually)</sys:String>
+    <sys:String x:Key="s.LogQueueCancelledOwned">Cancelled {0} job(s) from this batch in the printer queue (all other jobs kept)</sys:String>
+    <sys:String x:Key="s.LogStopQueueUnconfirmed">Could not reliably identify queue job ownership; no unmarked or other-batch job was cancelled. Sending stopped; check anything already submitted.</sys:String>
+    <sys:String x:Key="s.ToastPendingReview">{0} file(s) may be partly submitted and marked “Needs review”. Check before retrying.</sys:String>
+
+    <sys:String x:Key="s.StatusNoPrintable">No printable pages (not submitted)</sys:String>
+    <sys:String x:Key="s.StatusNoPrintableFiltered">No printable pages after filtering (not submitted)</sys:String>
+    <sys:String x:Key="s.LogNoPrintable">Skipped "{0}": no printable pages, not submitted (fix range/parity/layout and start again)</sys:String>
+    <sys:String x:Key="s.LogNoPrintableAll">Nothing to submit: none of the selected files has printable pages</sys:String>
+    <sys:String x:Key="s.MsgNoPrintable">None of the selected files has printable pages; nothing was submitted. Fix the range/parity/booklet settings and try again.</sys:String>
+    <sys:String x:Key="s.PlanNoPrintable">no printable pages (not submitted)</sys:String>
+    <sys:String x:Key="s.PlanNoPrintableCountFmt">⚠ {0} file(s) have no printable pages and will not be submitted.</sys:String>
+    <sys:String x:Key="s.PvBrowseOnlyFmt">Source preview only — this file has no printable pages ({0})</sys:String>
+    <sys:String x:Key="s.PvReasonRangeInvalid">the page range has no valid page number</sys:String>
+    <sys:String x:Key="s.PvReasonFilteredEmpty">parity/layout filtering leaves no printable page</sys:String>
+    <sys:String x:Key="s.PvRangeNone">no printable pages (source preview)</sys:String>
+    <sys:String x:Key="s.PvRangeBookletFmt">booklet imposition {0} pages / {1} slots (including blank padding)</sys:String>
+    <sys:String x:Key="s.PvBlankPage">blank padding page</sys:String>
+
+    <sys:String x:Key="s.ColPagesSourceSelected">Src/Sel</sys:String>
+    <sys:String x:Key="s.ColEstimate">Est. sides</sys:String>
+    <sys:String x:Key="s.HistoryPagesTip">Source pages / selected pages (older records may only have source pages)</sys:String>
+    <sys:String x:Key="s.HistoryEstimateTip">Estimated output sides (calculated from pages per sheet and copies; not a device-confirmed sheet count)</sys:String>
+    <sys:String x:Key="s.HistoryEstimateFmt">{0}-up×{1}≈{2}</sys:String>
+    <sys:String x:Key="s.HistoryEstimateTipFmt">Per copy ≈ {0} sides × {1} copies = ≈ {2} sides ({3}-up; estimate, not device-confirmed output)</sys:String>
+    <sys:String x:Key="s.RangeTipFilteredFmt">✗ No printable page remains after parity/layout filtering; file will not be submitted</sys:String>
+
+    <sys:String x:Key="s.FbLogNotSent">No logs were uploaded in this action (cancelled or not confirmed). The feedback page was still opened.</sys:String>
+    <sys:String x:Key="s.FbPreviewTitle">Confirm diagnostic logs before sending</sys:String>
+    <sys:String x:Key="s.FbPreviewBodyFmt">This attachment contains {0} app log file(s), totaling {1} bytes after compression.
+{2}
+
+Redacted sample:
+{3}</sys:String>
+    <sys:String x:Key="s.FbPreviewQuestion">This is only a sample. Logs may still contain file names, paths or printer names. Send this log package?</sys:String>
+
+    <sys:String x:Key="s.ImportSummaryFmt">Import: added {0}; skipped duplicates {1}, unsupported {2}, no access/unreadable {3}, missing paths {4}.</sys:String>
+    <sys:String x:Key="s.ImportConfirm">Add these files?</sys:String>
+    <sys:String x:Key="s.ImportConfirmTitle">Confirm import</sys:String>
+    <sys:String x:Key="s.ImportCancelled">Import cancelled; no files were added.</sys:String>
 </ResourceDictionary>

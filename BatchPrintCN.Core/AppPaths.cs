@@ -61,15 +61,17 @@ namespace BatchPrintCN
             }
         }
 
-        public static void Init()
+        public static void Init() => Init(AppContext.BaseDirectory, useUserProfile: true);
+
+        // 自动化测试使用独立目录，不读取旧版用户数据，目录不可写时也不回退到真实用户目录。
+        internal static void Init(string baseDir, bool useUserProfile)
         {
-            string baseDir = AppContext.BaseDirectory;
             try
             {
                 Directory.CreateDirectory(Path.Combine(baseDir, "logs"));
                 Portable = true;
             }
-            catch { Portable = false; }   // 程序目录只读（如 Program Files）
+            catch when (useUserProfile) { Portable = false; }   // 程序目录只读（如 Program Files）
 
             if (Portable)
             {
@@ -93,7 +95,7 @@ namespace BatchPrintCN
             try { Directory.CreateDirectory(PrintoutDir); } catch { }
             try { Directory.CreateDirectory(ConfigDir); } catch { }
 
-            MigrateLegacyData();
+            MigrateLegacyData(useUserProfile);
         }
 
         /// <summary>
@@ -102,11 +104,12 @@ namespace BatchPrintCN
         ///   ① {Root}\settings.json（旧便携布局）→ config\settings.json；
         ///   ② %LOCALAPPDATA%\BatchPrintCN\settings.json → config\settings.json；同源 data\history.db → data\history.db。
         /// </summary>
-        private static void MigrateLegacyData()
+        private static void MigrateLegacyData(bool useUserProfile)
         {
             try
             {
                 if (Portable) TryCopy(Path.Combine(Root, "settings.json"), SettingsPath);
+                if (!useUserProfile) return;
 
                 string old = LegacyAppDataRoot;
                 if (Directory.Exists(old))

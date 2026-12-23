@@ -49,20 +49,43 @@ namespace BatchPrintCN
 
         // ===== 注入点（产品代码不赋值；自检走桩，全程不真起 watcher、不真打印） =====
         // 就地初始化 = null 是给 CS0649（TreatWarningsAsErrors）看的。
-        internal static Func<bool> Busy = null;                       // 主窗是否正忙（忙则本轮不接）
-        internal static Func<WatchRule, string, bool> Fire = null;    // 交给主窗入队打印；true＝已接受
-        internal static Func<DateTime> Clock = null;                  // 时段判定用的"现在"（自检固定时钟）
-        internal static Action<WatchRule, string> MoveProbe = null;   // 打印后动作的落地（自检桩；null＝走本类 MoveToDone）
+        internal static Func<bool> Busy = null;                           // 主窗是否正忙（忙则本轮不接）
+        internal static Func<WatchTask, WatchOfferResult> Fire = null;    // 交给主窗尝试入队；返回接受/忙重试/拒绝
+        internal static Func<DateTime> Clock = null;                      // 时段判定用的"现在"（自检固定时钟）
+        internal static Action<WatchRule, string> MoveProbe = null;       // 打印后动作的落地（自检桩；null＝走本类 MoveToDone）
+        internal static bool WatchersDisabledForTest = false;             // xUnit 用：不建真实观察者/定时器，手动 RescanNow + Pump
+
+        /// <summary>引擎把稳定候选交给主窗后的三种结果：接受＝已入队等待结果；忙＝保留候选下拍重试；拒绝＝终态不归档。</summary>
+        internal enum WatchOfferResult { Accepted, Busy, Rejected }
+
+        /// <summary>已接受任务的最终结果（由主窗打印收尾回调）：只有 Submitted 才允许进入归档判断。</summary>
+        internal enum WatchTaskOutcome { Submitted, Failed, Cancelled, Unknown }
+
+        /// <summary>一次接单的任务标识与源文件版本快照；成功回调必须原样带回，归档前逐项核对。</summary>
+        internal sealed class WatchTask
+        {
+            public string TaskId;
+            public WatchRule Rule;
+            public string Path;
+            public string Identity;      // 接收时的大小＋最后写入时间＋创建时间
+        }
 
         /// <summary>规则运行读数（监视页展示：本轮已触发/等待中/跳过），按规则 Id 计。</summary>
         internal sealed class RuleStats
         {
-            public int Fired;
+            public int Fired;              // 接单数（主窗已接受并启动批次，尚不代表成功提交）
+            public int Rejected;           // 明确拒绝（无打印机/取消保存/不支持等），不归档
+            public int Completed;          // 成功提交到打印队列的回调数（不代表设备已确认出纸）
+            public int DeviceConfirmed;    // 设备实际出纸确认数：当前驱动/队列接口拿不到可靠回执，恒为 0（分别记账，不冒充已出纸）
+            public int Failed;             // 失败/取消/结果不明的回调数
             public int SkippedWindow;
             public int SkippedType;
             public int TimedOut;
-            public int Moved;
+            public int Moved;              // 归档成功数
+            public int MoveFailed;         // 移动失败（原件保留）
+            public int MoveSkipped;        // 源文件已变化/不存在，跳过归档
             public string LastFile = "";
+            public string LastResult = "";
         }
 
         private sealed class Cand
@@ -71,6 +94,7 @@ namespace BatchPrintCN
             public long Size;              // 上一次采样到的大小
             public long LastChangeMs;      // 上一次"大小发生变化"的时刻
             public long FirstMs;           // 第一次看到的时刻
+            public bool Offering;          // 正在交给主窗尝试入队，避免重入重复接单
         }
 
         private sealed class State
@@ -83,7 +107,8 @@ namespace BatchPrintCN
 
         private static readonly object Sync = new object();
         private static readonly Dictionary<string, State> States = new Dictionary<string, State>(StringComparer.Ordinal);
-        private static readonly Dictionary<string, string> Handled = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // 路径 → 身份串（大小＋最后写入时间）
+        private static readonly Dictionary<string, string> Handled = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // 路径 → 身份串（大小＋最后写入时间＋创建时间）
+        private static readonly Dictionary<string, WatchTask> ActiveTasks = new Dictionary<string, WatchTask>(StringComparer.Ordinal);   // 任务标识 → 接单快照
         private static DispatcherTimer _pump;
         private static long _startedAtTicks;
 
@@ -112,48 +137,51 @@ namespace BatchPrintCN
                     if (r == null || !r.Enabled || string.IsNullOrWhiteSpace(r.Folder)) continue;
                     if (WatchRules.CheckFolder(r.Folder, rules, r.Id) != WatchRules.FolderProblem.None) continue;   // 目录已不存在/被保护 ⇒ 不监视（页面里另有提示）
                     var st = new State { Rule = r };
-                    try
+                    if (!WatchersDisabledForTest)
                     {
-                        st.Watcher = new FileSystemWatcher(r.Folder)
+                        try
                         {
-                            IncludeSubdirectories = r.IncludeSubfolders,
-                            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
-                            // v1.2.2 修（2026-11-08 拍板）：内部缓冲从默认 4KB 提到 64KB——大批量落文件时
-                            // 4KB 很容易溢出，溢出即触发 Error 且 watcher 之后不可靠（配合下方重扫兜底）。
-                            InternalBufferSize = 64 * 1024,
-                            EnableRaisingEvents = true
-                        };
-                        st.Watcher.Created += (s, e) => OnEvent(st, e.FullPath);
-                        st.Watcher.Renamed += (s, e) => OnEvent(st, e.FullPath);
-                        // v1.2.2 修（2026-11-08 拍板）：Error（内部缓冲溢出等）之后该观察者已不可靠——
-                        // 原来只写日志等于静默漏文件；现在记日志后交 RescanAfterError 重建观察者并全目录重扫。
-                        st.Watcher.Error += (s, e) =>
+                            st.Watcher = new FileSystemWatcher(r.Folder)
+                            {
+                                IncludeSubdirectories = r.IncludeSubfolders,
+                                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                                // v1.2.2 修（2026-11-08 拍板）：内部缓冲从默认 4KB 提到 64KB——大批量落文件时
+                                // 4KB 很容易溢出，溢出即触发 Error 且 watcher 之后不可靠（配合下方重扫兜底）。
+                                InternalBufferSize = 64 * 1024,
+                                EnableRaisingEvents = true
+                            };
+                            st.Watcher.Created += (s, e) => OnEvent(st, e.FullPath);
+                            st.Watcher.Renamed += (s, e) => OnEvent(st, e.FullPath);
+                            // v1.2.2 修（2026-11-08 拍板）：Error（内部缓冲溢出等）之后该观察者已不可靠——
+                            // 原来只写日志等于静默漏文件；现在记日志后交 RescanAfterError 重建观察者并全目录重扫。
+                            st.Watcher.Error += (s, e) =>
+                            {
+                                FileLogger.Write("监视「" + WatchRules.DisplayNameOf(r) + "」观察者报错："
+                                    + (e.GetException() == null ? "" : e.GetException().Message) + "（将重建并全目录重扫）");
+                                RescanAfterError();
+                            };
+                        }
+                        catch (Exception ex)
                         {
-                            FileLogger.Write("监视「" + WatchRules.DisplayNameOf(r) + "」观察者报错："
-                                + (e.GetException() == null ? "" : e.GetException().Message) + "（将重建并全目录重扫）");
-                            RescanAfterError();
-                        };
-                    }
-                    catch (Exception ex)
-                    {
-                        FileLogger.Write("监视「" + WatchRules.DisplayNameOf(r) + "」起不来（已跳过这一条）：" + ex.Message);
-                        continue;
+                            FileLogger.Write("监视「" + WatchRules.DisplayNameOf(r) + "」起不来（已跳过这一条）：" + ex.Message);
+                            continue;
+                        }
                     }
                     States[r.Id] = st;
                 }
                 if (States.Count == 0) { _pump = null; return; }
                 _startedAtTicks = Now().Ticks;
-                if (_pump == null)
+                if (_pump == null && !WatchersDisabledForTest)
                 {
                     _pump = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PumpMilliseconds) };
                     _pump.Tick += (s, e) => { Pump(); PumpMoves(); };   // 同一拍里先看新文件，再处理"打印后移动"
                 }
-                _pump.Start();
+                if (_pump != null && !WatchersDisabledForTest) _pump.Start();
             }
         }
 
         /// <summary>主窗 Loaded 之后调这一句（GateMode 挡掉，自检直接调 <see cref="Apply"/>）；沿用 AutoUpdate 的幂等口径。</summary>
-        internal static void StartFromMain(Func<bool> busyProbe, Func<WatchRule, string, bool> fire)
+        internal static void StartFromMain(Func<bool> busyProbe, Func<WatchTask, WatchOfferResult> fire)
         {
             if (App.GateMode) return;
             lock (Sync)
@@ -171,6 +199,8 @@ namespace BatchPrintCN
                 StopWatchersOnly();
                 States.Clear();
                 Handled.Clear();
+                ActiveTasks.Clear();
+                MoveQueue.Clear();
             }
         }
 
@@ -212,6 +242,7 @@ namespace BatchPrintCN
             try
             {
                 if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+                if (WatchRules.IsInsideDoneFolder(st.Rule.Folder, path)) return;   // 归档区/其深层永不接单
                 lock (Sync)
                 {
                     if (st.Pending.Any(c => string.Equals(c.Path, path, StringComparison.OrdinalIgnoreCase))) return;   // 同一文件已在候选里
@@ -256,13 +287,18 @@ namespace BatchPrintCN
             }
         }
 
-        /// <summary>把规则目录里现存的文件逐个送进同一个候选入口 <see cref="OnEvent"/>（重复触发有去重，不抛）。</summary>
+        /// <summary>把规则目录里现存的文件逐个送进同一个候选入口 <see cref="OnEvent"/>（重复触发有去重，不抛）。
+        /// 归档区（「已完成」及其下层）在重扫时同样排除，避免把已归档文件重新接单。</summary>
         private static void EnqueueExisting(State st)
         {
             try
             {
                 var opt = st.Rule.IncludeSubfolders ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-                foreach (string f in Directory.EnumerateFiles(st.Rule.Folder, "*", opt)) OnEvent(st, f);
+                foreach (string f in Directory.EnumerateFiles(st.Rule.Folder, "*", opt))
+                {
+                    if (WatchRules.IsInsideDoneFolder(st.Rule.Folder, f)) continue;
+                    OnEvent(st, f);
+                }
             }
             catch (Exception ex) { FileLogger.Write("监视「" + WatchRules.DisplayNameOf(st.Rule) + "」全目录重扫失败：" + ex.Message); }
         }
@@ -271,23 +307,20 @@ namespace BatchPrintCN
 
         internal static void Pump()
         {
-            List<KeyValuePair<string, string>> toFire = new List<KeyValuePair<string, string>>();
-            List<string> toMove = new List<string>();
+            var offers = new List<KeyValuePair<State, Cand>>();
             List<string> windowSkips = new List<string>();
             List<string> typeSkips = new List<string>();
             List<string> timeouts = new List<string>();
-            Dictionary<string, WatchRule> ruleOf = new Dictionary<string, WatchRule>(StringComparer.Ordinal);
 
             lock (Sync)
             {
-                bool busy = Busy != null && Busy();
                 foreach (State st in States.Values)
                 {
-                    ruleOf[st.Rule.Id] = st.Rule;
                     for (int i = st.Pending.Count - 1; i >= 0; i--)
                     {
                         Cand c = st.Pending[i];
                         if (!File.Exists(c.Path)) { st.Pending.RemoveAt(i); continue; }     // 文件已被用户移走/改名
+                        if (WatchRules.IsInsideDoneFolder(st.Rule.Folder, c.Path)) { st.Pending.RemoveAt(i); continue; }
                         long size = SafeSize(c.Path);
                         long now = NowMs();
                         if (size != c.Size) { c.Size = size; c.LastChangeMs = now; continue; }   // 还在写：重置静默计时
@@ -301,13 +334,8 @@ namespace BatchPrintCN
                         if (IsAlreadyHandled(c.Path)) { st.Pending.RemoveAt(i); continue; }
                         if (!WatchRules.InWindow(Now(), st.Rule.AllDay, st.Rule.StartTime, st.Rule.EndTime))
                         { windowSkips.Add(st.Rule.Id + "|" + c.Path); st.Pending.RemoveAt(i); continue; }
-                        if (busy) break;                                                     // 主窗在打印：这一条留到下一拍
-                        st.Pending.RemoveAt(i);
-                        MarkHandled(c.Path, size);
-                        st.Stats.Fired++;
-                        st.Stats.LastFile = FileName(c.Path);
-                        toFire.Add(new KeyValuePair<string, string>(st.Rule.Id, c.Path));
-                        if (st.Rule.MoveAfterPrint) toMove.Add(st.Rule.Id + "|" + c.Path);
+                        if (c.Offering) continue;
+                        offers.Add(new KeyValuePair<State, Cand>(st, c));
                     }
                 }
                 foreach (string s in windowSkips) { State st = StateOf(s.Split('|')[0]); if (st != null) { st.Stats.SkippedWindow++; st.Stats.LastFile = FileName(s.Split('|')[1]); } }
@@ -315,33 +343,125 @@ namespace BatchPrintCN
                 foreach (string s in timeouts) { State st = StateOf(s.Split('|')[0]); if (st != null) st.Stats.TimedOut++; }
             }
 
-            foreach (var kv in toFire)
+            // 逐个交主窗尝试入队（不在共享锁内调用 UI/线程回调）：
+            // · Accepted → 移出候选、记已处理、登记任务快照，等主窗打印收尾回调后才允许归档；
+            // · Busy → 候选原样保留，下一拍重试（不记已处理、不归档）；
+            // · Rejected → 终态拒绝，移出候选并记已处理（同一版本不因重扫反复尝试/弹窗），归档请求恒为 0。
+            foreach (KeyValuePair<State, Cand> offer in offers)
             {
-                WatchRule r;
-                if (ruleOf.TryGetValue(kv.Key, out r)) RaiseFire(r, kv.Value);
+                State st = offer.Key;
+                Cand c = offer.Value;
+                if (Busy != null && Busy()) break;                                        // 每次接单前重新检查忙碌
+                lock (Sync)
+                {
+                    if (!st.Pending.Contains(c) || c.Offering) continue;
+                    c.Offering = true;
+                }
+
+                string identity = HandledIdentity(st.Rule, c.Path);
+                if (identity == null)
+                {
+                    lock (Sync) { c.Offering = false; st.Pending.Remove(c); }
+                    continue;
+                }
+                var task = new WatchTask { TaskId = Guid.NewGuid().ToString("N"), Rule = st.Rule, Path = c.Path, Identity = identity };
+                WatchOfferResult result;
+                var fire = Fire;
+                if (fire == null) result = WatchOfferResult.Rejected;
+                else
+                {
+                    try { result = fire(task); }
+                    catch (Exception ex)
+                    {
+                        FileLogger.Write("监视：交给打印队列失败（" + FileName(c.Path) + "）：" + ex.Message);
+                        result = WatchOfferResult.Rejected;
+                    }
+                }
+
+                lock (Sync)
+                {
+                    c.Offering = false;
+                    if (result == WatchOfferResult.Accepted)
+                    {
+                        st.Pending.Remove(c);
+                        MarkHandled(c.Path, identity);
+                        st.Stats.Fired++;
+                        st.Stats.LastFile = FileName(c.Path);
+                        st.Stats.LastResult = "Accepted";
+                        ActiveTasks[task.TaskId] = task;
+                    }
+                    else if (result == WatchOfferResult.Rejected)
+                    {
+                        st.Pending.Remove(c);
+                        MarkHandled(c.Path, identity);
+                        st.Stats.Rejected++;
+                        st.Stats.LastFile = FileName(c.Path);
+                        st.Stats.LastResult = "Rejected";
+                    }
+                    // Busy：保留候选表里的原条目，下一拍再试
+                }
+                if (result == WatchOfferResult.Accepted && Busy != null && Busy()) break;
+                if (result == WatchOfferResult.Busy || result == WatchOfferResult.Rejected) break;
             }
+
             foreach (string s in timeouts)
                 FileLogger.Write("监视：文件等了 30 分钟仍没写完或一直被打不开，已放弃这一条：" + FileName(s.Split('|')[1]));
             foreach (string s in windowSkips)
                 FileLogger.Write("监视：「" + FileName(s.Split('|')[1]) + "」落在生效时段外，未打印（要改时段到「监视」页调整）");
             foreach (string s in typeSkips)
                 FileLogger.Write("监视：「" + FileName(s.Split('|')[1]) + "」不在本规则的文件类型里或应用不支持该格式，已跳过");
-
-            // 打印后动作：等主窗空了、文件也释放了再移动（移动失败就原地保留并记日志——绝不删除）
-            foreach (string s in toMove)
-            {
-                string[] parts = s.Split('|');
-                WatchRule r;
-                if (ruleOf.TryGetValue(parts[0], out r)) ScheduleMove(r, parts[1]);
-            }
         }
 
-        private static void RaiseFire(WatchRule r, string path)
+        /// <summary>
+        /// 主窗打印收尾回调：必须带回任务标识与接收时的源文件版本。
+        /// 只有 Submitted 且当前文件身份与接收快照一致时才把归档请求入队；失败/取消/不明/源文件已替换均不归档。
+        /// </summary>
+        internal static void CompleteTask(string taskId, string identity, WatchTaskOutcome outcome, string detail = null)
         {
-            var fire = Fire;
-            if (fire == null) return;
-            try { fire(r, path); }
-            catch (Exception ex) { FileLogger.Write("监视：交给打印队列失败（" + FileName(path) + "）：" + ex.Message); }
+            WatchTask task;
+            lock (Sync)
+            {
+                if (string.IsNullOrEmpty(taskId) || !ActiveTasks.TryGetValue(taskId, out task)) return;
+                if (!string.Equals(task.Identity, identity, StringComparison.Ordinal)) return;
+                ActiveTasks.Remove(taskId);
+            }
+            State st = StateOf(task.Rule != null ? task.Rule.Id : null);
+            string name = FileName(task.Path);
+            if (outcome != WatchTaskOutcome.Submitted)
+            {
+                lock (Sync)
+                {
+                    if (st != null) { st.Stats.Failed++; st.Stats.LastFile = name; st.Stats.LastResult = outcome.ToString(); }
+                }
+                FileLogger.Write("监视：任务未成功提交（" + outcome + "），不归档：" + name
+                    + (string.IsNullOrWhiteSpace(detail) ? "" : "（" + detail + "）"));
+                return;
+            }
+
+            string current = HandledIdentity(task.Rule, task.Path);
+            if (current == null || !string.Equals(current, task.Identity, StringComparison.Ordinal))
+            {
+                lock (Sync)
+                {
+                    if (st != null) { st.Stats.MoveSkipped++; st.Stats.LastFile = name; st.Stats.LastResult = "SourceChanged"; }
+                }
+                FileLogger.Write("监视：源文件在提交后已变化或不在原路径，不归档：" + task.Path);
+                return;
+            }
+
+            lock (Sync)
+            {
+                if (st != null) { st.Stats.Completed++; st.Stats.LastFile = name; st.Stats.LastResult = "Submitted"; }
+                if (task.Rule != null && task.Rule.MoveAfterPrint)
+                {
+                    bool exists = MoveQueue.Any(m => string.Equals(m.TaskId, task.TaskId, StringComparison.Ordinal));
+                    if (!exists)
+                    {
+                        MoveQueue.Add(new MoveRequest { TaskId = task.TaskId, Rule = task.Rule, Path = task.Path, Identity = task.Identity });
+                    }
+                }
+            }
+            FileLogger.Write("监视：任务已成功提交到打印队列" + (task.Rule != null && task.Rule.MoveAfterPrint ? "，等待归档（设备实际出纸未确认）" : "（设备实际出纸未确认）") + "：" + name);
         }
 
         private static State StateOf(string id)
@@ -366,7 +486,7 @@ namespace BatchPrintCN
             {
                 var fi = new FileInfo(path);
                 if (!fi.Exists) return null;
-                return fi.Length + "@" + fi.LastWriteTimeUtc.Ticks;
+                return fi.Length + "@" + fi.LastWriteTimeUtc.Ticks + "@" + fi.CreationTimeUtc.Ticks;
             }
             catch { return null; }
         }
@@ -379,85 +499,110 @@ namespace BatchPrintCN
             return now != null && string.Equals(old, now, StringComparison.Ordinal);
         }
 
-        private static void MarkHandled(string path, long size)
+        private static void MarkHandled(string path, string identity)
         {
+            if (string.IsNullOrEmpty(identity)) return;
             if (Handled.Count >= HandledCap)
             {
                 var kill = Handled.Keys.Take(Handled.Count / 2).ToList();
                 foreach (string k in kill) Handled.Remove(k);
             }
-            Handled[path] = size + "@" + SafeWriteUtc(path).Ticks;
+            Handled[path] = identity;
         }
 
-        private static DateTime SafeWriteUtc(string path)
+        // ===== 打印后动作：提交成功后按任务与文件身份归档到「已完成」子文件夹（永不删除） =====
+
+        private sealed class MoveRequest
         {
-            try { return File.GetLastWriteTimeUtc(path); } catch { return DateTime.MinValue; }
+            public string TaskId;
+            public WatchRule Rule;
+            public string Path;
+            public string Identity;
         }
 
-        // ===== 打印后动作：移动到「已完成」子文件夹（永不删除） =====
-
-        private static readonly List<KeyValuePair<WatchRule, string>> MoveQueue = new List<KeyValuePair<WatchRule, string>>();
-
-        private static void ScheduleMove(WatchRule r, string path)
-        {
-            lock (Sync)
-            {
-                if (!MoveQueue.Any(x => x.Key == r && string.Equals(x.Value, path, StringComparison.OrdinalIgnoreCase)))
-                    MoveQueue.Add(new KeyValuePair<WatchRule, string>(r, path));
-            }
-        }
+        private static readonly List<MoveRequest> MoveQueue = new List<MoveRequest>();
 
         /// <summary>
         /// 移动队列的一拍（主窗空了才动）：目标＝规则目录下的「已完成」子文件夹；同名自动加序号；
-        /// <b>任何失败都只记日志、原文件留在原地</b>（红线：不做删除，也不因为搬不动就把任务判死）。
+        /// 移动前再次核对源文件身份，已变化/缺失则不移动新文件；<b>任何失败都只记日志、原文件留在原地</b>，
+        /// 且成功计数只在真正搬成后增加（红线：不做删除，也不因为搬不动就把任务判死）。
         /// </summary>
         internal static void PumpMoves()
         {
-            List<KeyValuePair<WatchRule, string>> snapshot;
-            lock (Sync) snapshot = new List<KeyValuePair<WatchRule, string>>(MoveQueue);
+            List<MoveRequest> snapshot;
+            lock (Sync) snapshot = new List<MoveRequest>(MoveQueue);
             if (snapshot.Count == 0) return;
             if (Busy != null && Busy()) return;
-            foreach (var kv in snapshot)
+            foreach (MoveRequest req in snapshot)
             {
-                WatchRule r = kv.Key;
-                string path = kv.Value;
-                if (!File.Exists(path)) { lock (Sync) MoveQueue.Remove(kv); continue; }
-                if (!WatchRules.CanOpenExclusive(path)) continue;      // 还在被占用：下一拍再试
-                string moved = TryMove(r, path);
-                lock (Sync) MoveQueue.Remove(kv);
-                State st = StateOf(r.Id);
-                if (st != null)
+                WatchRule r = req.Rule;
+                string path = req.Path;
+                bool remove = false;
+                State st = StateOf(r != null ? r.Id : null);
+                if (!File.Exists(path))
                 {
-                    if (moved != null) { st.Stats.Moved++; }
-                    if (moved != path) st.Stats.LastFile = FileName(path);
+                    lock (Sync)
+                    {
+                        if (st != null) { st.Stats.MoveSkipped++; st.Stats.LastFile = FileName(path); st.Stats.LastResult = "Missing"; }
+                    }
+                    FileLogger.Write("监视：待归档文件已不在原路径，不归档：" + path);
+                    remove = true;
                 }
+                else if (!string.Equals(HandledIdentity(r, path), req.Identity, StringComparison.Ordinal))
+                {
+                    lock (Sync)
+                    {
+                        if (st != null) { st.Stats.MoveSkipped++; st.Stats.LastFile = FileName(path); st.Stats.LastResult = "SourceChanged"; }
+                    }
+                    FileLogger.Write("监视：源文件在归档前已变化，不移动新文件：" + path);
+                    remove = true;
+                }
+                else if (!WatchRules.CanOpenExclusive(path)) continue;      // 还在被占用：下一拍再试
+                else
+                {
+                    string target;
+                    bool ok = TryMove(r, path, out target);
+                    lock (Sync)
+                    {
+                        if (st != null)
+                        {
+                            if (ok) { st.Stats.Moved++; st.Stats.LastFile = FileName(path); st.Stats.LastResult = "Archived"; }
+                            else { st.Stats.MoveFailed++; st.Stats.LastFile = FileName(path); st.Stats.LastResult = "MoveFailed"; }
+                        }
+                    }
+                    remove = true;
+                }
+                if (remove) lock (Sync) MoveQueue.Remove(req);
             }
         }
 
-        private static string TryMove(WatchRule r, string path)
+        private static bool TryMove(WatchRule r, string path, out string target)
         {
+            target = path;
             try
             {
                 var probe = MoveProbe;
-                if (probe != null) { probe(r, path); return path; }
+                if (probe != null) { probe(r, path); return true; }
                 string dir = Path.Combine(r.Folder, WatchRules.DoneFolderName);
                 Directory.CreateDirectory(dir);
-                string target = Path.Combine(dir, Path.GetFileName(path));
+                string dest = Path.Combine(dir, Path.GetFileName(path));
                 int n = 2;
-                while (File.Exists(target))
+                while (File.Exists(dest))
                 {
                     string stem = Path.GetFileNameWithoutExtension(path), ext = Path.GetExtension(path);
-                    target = Path.Combine(dir, stem + " (" + n + ")" + ext);
+                    dest = Path.Combine(dir, stem + " (" + n + ")" + ext);
                     n++;
                 }
-                File.Move(path, target);
+                File.Move(path, dest);
+                target = dest;
                 FileLogger.Write("监视：「" + Path.GetFileName(path) + "」已按规则「" + WatchRules.DisplayNameOf(r) + "」移动到 " + target);
-                return target;
+                return true;
             }
             catch (Exception ex)
             {
                 FileLogger.Write("监视：移动「" + FileName(path) + "」没成功，文件已原地保留（本功能不删除任何文件）：" + ex.Message);
-                return path;
+                target = path;
+                return false;
             }
         }
 
@@ -475,11 +620,13 @@ namespace BatchPrintCN
             }
         }
 
-        /// <summary>自检直取：按"打印后动作"把文件搬进「已完成」（走产品同一条 <see cref="TryMove"/>，撞名自动加序号；文件不存在就原样返回、不抛）。</summary>
+        /// <summary>自检直取：按"打印后动作"把文件搬进「已完成」（走产品同一条 <see cref="TryMove"/>，撞名自动加序号；文件不存在或移动失败就原样返回、不抛）。</summary>
         internal static string MoveToForTest(WatchRule rule, string path)
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return path;
-            return TryMove(rule, path);
+            string target;
+            TryMove(rule, path, out target);
+            return target;
         }
 
         /// <summary>自检用：把内部状态清干净（不影响产品行为）。</summary>
@@ -490,8 +637,10 @@ namespace BatchPrintCN
                 StopWatchersOnly();
                 States.Clear();
                 Handled.Clear();
+                ActiveTasks.Clear();
                 MoveQueue.Clear();
                 Busy = null; Fire = null; Clock = null; MoveProbe = null;
+                WatchersDisabledForTest = false;
             }
         }
     }

@@ -21,11 +21,18 @@ namespace BatchPrintCN
     /// <summary>
     /// v1.2.2 修（2026-11-08 拍板）：用户主动取消打印（如加密 PDF 弹窗里点了取消）时由打印引擎抛出，
     /// 取代原先泛型 Exception——异常类型与失败、故障说开，方便上层与日志把"用户不打了"与"打不了"分开看。
-    /// 上层无需专门接：BatchPrinter.Run 的逐文件 catch(Exception) 会按既有失败记账（记"失败"行、写日志、
-    /// 继续打后续文件），消息原文不变，只是类型更准确。
+    /// D（V14/V16）：MayHaveSubmitted=true 表示停止时该文件已经进入提交/渲染阶段（可能已部分提交，
+    /// 必须单列「待核对」而不是当作确定未提交自动续打）；false 表示尚未提交，可留在续打队列。
     /// </summary>
     public sealed class PrintCancelledException : Exception
     {
-        public PrintCancelledException(string message) : base(message) { }
+        public bool MayHaveSubmitted { get; }
+
+        public PrintCancelledException(string message) : this(message, false) { }
+
+        public PrintCancelledException(string message, bool mayHaveSubmitted) : base(message)
+        {
+            MayHaveSubmitted = mayHaveSubmitted;
+        }
     }
 }

@@ -137,7 +137,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
                          列内显示仍是 FolderText 的 "—" 兜底口径；Folder 为空（旧记录）气泡置空不出空框（样式内 Trigger）。
                          v1.2.2 功能（2026-11-14 老板需求）：列头改名「原文件所在路径」（s.HistoryFolder），列宽 110→124
                          容纳新标题；多出的 14px 从打印机列匀出（110→96——该列本就截断＋有气泡兜底），固定列合计 544 不变。 -->
-                    <DataGridTextColumn x:Name="ColFolder" Binding="{Binding FolderText}" Width="124" MinWidth="100" ElementStyle="{StaticResource CellTextTipFolder}">
+                    <DataGridTextColumn x:Name="ColFolder" Binding="{Binding FolderText}" Width="110" MinWidth="100" ElementStyle="{StaticResource CellTextTipFolder}">
                         <DataGridTextColumn.Header>
                             <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistorySortHint}">
                                 <TextBlock Text="{DynamicResource s.HistoryFolder}" TextWrapping="NoWrap"/>
@@ -145,15 +145,24 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
                             </StackPanel>
                         </DataGridTextColumn.Header>
                     </DataGridTextColumn>
-                    <DataGridTextColumn Binding="{Binding Pages}" Width="Auto" MinWidth="60" ElementStyle="{StaticResource CellText}">
+                    <!-- V25：页数列改为「源页/选中页」；另加预计面数列（估算，带悬浮说明） -->
+                    <DataGridTextColumn Binding="{Binding PagesDetailText}" Width="68" MinWidth="60" ElementStyle="{StaticResource CellText}">
                         <DataGridTextColumn.Header>
-                            <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistorySortHint}">
-                                <TextBlock Text="{DynamicResource s.ColPages}" TextWrapping="NoWrap"/>
+                            <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistoryPagesTip}">
+                                <TextBlock Text="{DynamicResource s.ColPagesSourceSelected}" TextWrapping="NoWrap"/>
                                 <TextBlock Text="⇅" FontSize="10" Margin="4,0,0,0" Opacity="0.55" VerticalAlignment="Center" TextWrapping="NoWrap"/>
                             </StackPanel>
                         </DataGridTextColumn.Header>
                     </DataGridTextColumn>
-                    <DataGridTextColumn Binding="{Binding Copies}" Width="Auto" MinWidth="60" ElementStyle="{StaticResource CellText}">
+                    <DataGridTextColumn Binding="{Binding EstimateText}" Width="76" MinWidth="68" ElementStyle="{StaticResource CellTextTip}">
+                        <DataGridTextColumn.Header>
+                            <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistoryEstimateTip}">
+                                <TextBlock Text="{DynamicResource s.ColEstimate}" TextWrapping="NoWrap"/>
+                                <TextBlock Text="⇅" FontSize="10" Margin="4,0,0,0" Opacity="0.55" VerticalAlignment="Center" TextWrapping="NoWrap"/>
+                            </StackPanel>
+                        </DataGridTextColumn.Header>
+                    </DataGridTextColumn>
+                    <DataGridTextColumn Binding="{Binding Copies}" Width="52" MinWidth="52" ElementStyle="{StaticResource CellText}">
                         <DataGridTextColumn.Header>
                             <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistorySortHint}">
                                 <TextBlock Text="{DynamicResource s.ColCopies}" TextWrapping="NoWrap"/>
@@ -164,7 +173,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
                     <!-- V4.5-2（决2）：状态值不再由存储层直出中文——HistoryRow.Success（结构化布尔）决定文案与上色，
                          StatusText 按当前界面语言取 s.HistStatusOk/s.HistStatusFail（切英文即显英文），
                          上色沿用主页修整16 的两枚主题键（成功绿/失败红），气泡提示沿用 CellTextTip 口径。 -->
-                    <DataGridTextColumn Binding="{Binding StatusText}" Width="70" ElementStyle="{StaticResource CellTextHistStatus}">
+                    <DataGridTextColumn Binding="{Binding StatusText}" Width="54" MinWidth="54" ElementStyle="{StaticResource CellTextHistStatus}">
                         <DataGridTextColumn.Header>
                             <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistorySortHint}">
                                 <TextBlock Text="{DynamicResource s.HistoryStatus}" TextWrapping="NoWrap"/>
@@ -182,7 +191,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
                     </DataGridTextColumn>
                     <!-- v1.2.2 功能（2026-11-14 老板需求）：打印机列 110→96——给「原文件所在路径」新标题让 14px；
                          该列本就截断＋挂 CellTextTip 气泡兜底，列头"打印机＋漏斗"实测宽度仍在 96 内。 -->
-                    <DataGridTextColumn Binding="{Binding Printer}" Width="96" ElementStyle="{StaticResource CellTextTip}">
+                    <DataGridTextColumn Binding="{Binding Printer}" Width="80" ElementStyle="{StaticResource CellTextTip}">
                         <DataGridTextColumn.Header>
                             <StackPanel Orientation="Horizontal" ToolTipService.ToolTip="{DynamicResource s.HistorySortHint}">
                                 <TextBlock Text="{DynamicResource s.Printer}" TextWrapping="NoWrap"/>

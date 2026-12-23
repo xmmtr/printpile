@@ -148,12 +148,13 @@ namespace BatchPrintCN
                 bool booklet = E.Booklet;   // 小册子优先：强制 2 版横排，忽略每页版数与奇偶页
                 using (var doc = new PrintDocument())
                 {
-                    doc.DocumentName = job.DisplayName ?? job.Name;
+                    doc.DocumentName = DocumentNameFor(job);
                     ApplyPrinter(doc, job);
                     // v1.2.2 修（2026-11-08 拍板）：拼版入口的白名单防御——生效参数里的每页版数若被旧数据/
                     // 手改模板带成 {1,2,4,6,9,16} 之外的值，这里一律归 1（单版单页），不让非法值走进拼版数学
                     //（ComputeGrid 的 default 档虽兜成 1×1，但 sheetCount 仍按非法 n 切分，版面会错乱）。
                     int n = booklet ? 2 : PagesPerSheetSafe(E.PagesPerSheet);
+                    bool stoppedDuringPages = false;
                     if (n == 1)
                     {
                         int pos = 0;
@@ -168,6 +169,14 @@ namespace BatchPrintCN
                         doc.PrintPage += (s, e) =>
                         {
                             if (pos >= pages.Length) { e.HasMorePages = false; return; }
+                            // D（V14）：每页渲染前检查停止信号，停止后不再渲染下一张。
+                            if (StopRequested)
+                            {
+                                stoppedDuringPages = true;
+                                e.HasMorePages = false;
+                                e.Cancel = true;
+                                return;
+                            }
                             int pageIndex = pages[pos];
                             bool landscape = pageLandscapes[pos];
                             pos++;
@@ -194,6 +203,14 @@ namespace BatchPrintCN
                         doc.PrintPage += (s, e) =>
                         {
                             if (sheet >= sheetCount) { e.HasMorePages = false; return; }
+                            // D（V14）：每面拼版前及每个格子渲染前检查停止信号。
+                            if (StopRequested)
+                            {
+                                stoppedDuringPages = true;
+                                e.HasMorePages = false;
+                                e.Cancel = true;
+                                return;
+                            }
                             e.PageSettings.Landscape = gridLandscape;
                             int start = sheet * n;
                             int cellW = Math.Max(1, e.MarginBounds.Width / cols);
@@ -203,6 +220,13 @@ namespace BatchPrintCN
                                 int logical = start + i;
                                 if (logical >= pages.Length) break;
                                 if (pages[logical] < 0) continue;   // F6：小册子空白补位页（-1）跳过绘制
+                                if (StopRequested)
+                                {
+                                    stoppedDuringPages = true;
+                                    e.HasMorePages = false;
+                                    e.Cancel = true;
+                                    return;
+                                }
                                 int c = i % cols;
                                 int r = i / cols;
                                 using (Bitmap bmp = pdf.RenderPage(pages[logical], 200f))
@@ -217,7 +241,12 @@ namespace BatchPrintCN
                             e.HasMorePages = sheet < sheetCount;
                         };
                     }
+                    // 提交前再检查一次：尚未调用 doc.Print 就停止＝确定未提交，可留在续打队列。
+                    if (StopRequested) throw new PrintCancelledException("已停止：提交前（" + job.Name + "）", false);
+                    _currentMayHaveSubmitted = true;   // 进入提交/渲染阶段：之后停止一律按可能部分提交处理
                     doc.Print();
+                    if (stoppedDuringPages)
+                        throw new PrintCancelledException("已在渲染中停止（可能已部分提交，请核对）", true);
                 }
             }
             return totalPages;
@@ -228,9 +257,10 @@ namespace BatchPrintCN
             if (E.PagesPerSheet > 1) _log("提示：图片按单页打印；每页版数仅对 PDF 多页文档生效。");
             using (var doc = new PrintDocument())
             {
-                doc.DocumentName = job.Name;
+                doc.DocumentName = DocumentNameFor(job);
                 ApplyPrinter(doc, job);
                 bool painted = false;
+                bool stoppedDuringPage = false;
                 using (var img = Image.FromFile(job.FilePath))
                 {
                     bool landscape = UseLandscape(new SizeF(img.Width, img.Height));
@@ -239,6 +269,13 @@ namespace BatchPrintCN
                     {
                         if (painted) { e.HasMorePages = false; return; }
                         painted = true;
+                        if (StopRequested)
+                        {
+                            stoppedDuringPage = true;
+                            e.HasMorePages = false;
+                            e.Cancel = true;
+                            return;
+                        }
                         e.PageSettings.Landscape = landscape;
                         // B-4（V4.4 修整）：图片通道改走 ApplyScaleMode，与 PDF/Office 同口径——
                         // 原来只用 ApplyScale（认 FitToPage/百分比），「不缩放/缩小适配/拉伸适配」三档对图片静默无效。
@@ -247,7 +284,11 @@ namespace BatchPrintCN
                         DrawPage(e.Graphics, img, rect);
                         e.HasMorePages = false;
                     };
+                    if (StopRequested) throw new PrintCancelledException("已停止：提交前（" + job.Name + "）", false);
+                    _currentMayHaveSubmitted = true;
                     doc.Print();
+                    if (stoppedDuringPage)
+                        throw new PrintCancelledException("已在渲染中停止（可能已部分提交，请核对）", true);
                 }
             }
             return 1;

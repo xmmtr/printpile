@@ -98,11 +98,19 @@ namespace BatchPrintCN
 
         public static DocKind? GetKind(string path)
         {
+            bool accessError;
+            return GetKind(path, out accessError);
+        }
+
+        /// <summary>G（V22）：分类并区分“不可读/无权限”与“格式不支持”，供导入计数使用（一次打开文件）。</summary>
+        internal static DocKind? GetKind(string path, out bool accessError)
+        {
+            accessError = false;
             string ext = Path.GetExtension(path).ToLowerInvariant();
             // v1.2.2 修：原只读 8 字节，而 webp 判定要看第 8~11 字节的 WEBP 标记——8 字节缓冲
             // 使 h.Length>=12 永假、webp 从未识别成功过（扩展名清单宣称支持实为死功能）。读到 16 字节覆盖
             // 全部魔数需求；其余格式只看更短前缀，行为不变。
-            byte[] head = ReadHead(path, 16);
+            byte[] head = ReadHeadChecked(path, 16, out accessError);
             if (head == null) return null;   // 文件不可读视为不支持
 
             if (ext == ".pdf") return HasPrefix(head, 0x25, 0x50, 0x44, 0x46, 0x2D) ? DocKind.Pdf : null;          // %PDF-
@@ -125,6 +133,12 @@ namespace BatchPrintCN
         // Magic Number：常见格式文件头签名校验（V3.1 卫生项）
         private static byte[] ReadHead(string path, int count)
         {
+            return ReadHeadChecked(path, count, out _);
+        }
+
+        private static byte[] ReadHeadChecked(string path, int count, out bool accessError)
+        {
+            accessError = false;
             try
             {
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -134,7 +148,9 @@ namespace BatchPrintCN
                     return n > 0 ? buf : null;
                 }
             }
-            catch { return null; }
+            catch (UnauthorizedAccessException) { accessError = true; return null; }
+            catch (IOException) { accessError = true; return null; }
+            catch { accessError = true; return null; }
         }
 
         private static bool HasPrefix(byte[] head, params byte[] sig)
@@ -201,6 +217,9 @@ namespace BatchPrintCN
         public PrintDiagnostics Diag { get; set; }
     }
 
+    /// <summary>D（V14–V16）：单个文件的最终去向——成功提交 / 失败 / 未提交即停止 / 可能已部分提交（待核对）。</summary>
+    public enum PrintRecordOutcome { Submitted, Failed, Cancelled, Partial }
+
     /// <summary>单文件打印结果记录（R3：打印完成后输出统计表格用）。</summary>
     public sealed class PrintRecord
     {
@@ -213,6 +232,15 @@ namespace BatchPrintCN
         public string Printer;   // 目标打印机
         public string Engine;    // V3.1：转换引擎（com / minipdf / com(回退)；非 Office 文件记 "-"）
         public string SourceFolder;   // V4.2：打印时源文件所在目录（取不到记空串，历史页旧记录显示 "—"）
+        /// <summary>D（V16）：本文件结果分类；Partial＝停止时可能已部分提交，必须人工核对、不得自动整份续打。</summary>
+        public PrintRecordOutcome Outcome = PrintRecordOutcome.Submitted;
+        // V25：页数/版数分账——源页数、选中页数、每面版数、每份预计面数、全部份数预计面数。
+        // 全部为“预计/统计”口径，不代表设备实际出纸；旧记录缺这些列时按 0 处理（界面显示“—”）。
+        public int SourcePages;
+        public int SelectedPages;
+        public int PagesPerSheet;
+        public int EstimatedSidesPerCopy;
+        public int EstimatedTotalSides;
     }
 
     /// <summary>一批打印任务的运行结果（R2 剩余任务 + R3 统计记录）。</summary>
@@ -220,7 +248,8 @@ namespace BatchPrintCN
     {
         public int Ok;
         public int Fail;
-        public List<PrintJob> Remaining = new List<PrintJob>();   // 停止后尚未打印的文件
+        public List<PrintJob> Remaining = new List<PrintJob>();   // 停止后确定尚未提交、可自动续打的文件
+        public List<PrintJob> PendingReview = new List<PrintJob>(); // 停止时可能已部分提交、需人工核对的当前文件
         public List<PrintRecord> Records = new List<PrintRecord>(); // 每个文件的统计记录
     }
 
@@ -452,14 +481,18 @@ namespace BatchPrintCN
         /// 双面/黑白/纸张/缩放/份数/页码统一生效（pdfium 通道）。
         /// </summary>
         public static (bool success, int pages) TryPrint(PrintJob job, string printer, PrintOptions opt, Func<bool> isCancelled, BatchPrinter.LogHandler log)
-            => TryPrint(job, printer, opt, isCancelled, log, "com");
+            => TryPrint(job, printer, opt, isCancelled, log, "com", null);
 
-        public static (bool success, int pages) TryPrint(PrintJob job, string printer, PrintOptions opt, Func<bool> isCancelled, BatchPrinter.LogHandler log, string engine)
+        public static (bool success, int pages) TryPrint(PrintJob job, string printer, PrintOptions opt, Func<bool> isCancelled, BatchPrinter.LogHandler log, string engine, string batchToken = null)
         {
             if (!CanHandle(job)) return (false, 0);
             try
             {
-                return PrintViaPdfExport(job, printer, opt, isCancelled, log, engine);
+                return PrintViaPdfExport(job, printer, opt, isCancelled, log, engine, batchToken);
+            }
+            catch (PrintCancelledException)
+            {
+                throw;   // D（V14）：用户停止不是转换失败，原样交给批次收尾区分为未提交/待核对
             }
             catch (Exception ex)
             {
@@ -469,11 +502,16 @@ namespace BatchPrintCN
         }
 
         // 无感通道主流程：导出临时 PDF → 复用 pdfium 打印 → 清理临时文件
-        private static (bool success, int pages) PrintViaPdfExport(PrintJob job, string printer, PrintOptions opt, Func<bool> isCancelled, BatchPrinter.LogHandler log, string engine)
+        private static (bool success, int pages) PrintViaPdfExport(PrintJob job, string printer, PrintOptions opt, Func<bool> isCancelled, BatchPrinter.LogHandler log, string engine, string batchToken)
         {
-            if (Cancelled(isCancelled, log)) return (false, 0);
-            string tmp = ExportToPdf(job, engine, log);
+            if (Cancelled(isCancelled, log)) throw new PrintCancelledException("已停止：尚未开始转换（" + job.Name + "）");
+            string tmp = ExportToPdf(job, engine, log, isCancelled);
             if (string.IsNullOrEmpty(tmp) || !File.Exists(tmp)) return (false, 0);
+            if (Cancelled(isCancelled, log))
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw new PrintCancelledException("已停止：转换完成后尚未提交（" + job.Name + "）");
+            }
             int pages = 0;
             try { using (var t = PdfiumFile.Open(tmp)) pages = t.PageCount; } catch { }
             // 45 号·改1：转换完成后对生成的 PDF 做一次**只读**版面体检（超界检测），结论只进日志与界面，不参与打印决策。
@@ -503,7 +541,14 @@ namespace BatchPrintCN
                     Diag = new PrintDiagnostics { Silent = true },   // 45 号·改2：内层通道不再重复打体检行与作业摘要行
                 };
                 var bp = new BatchPrinter(printer, opt, log, null, null);
+                bp.CancelProbe = isCancelled;   // D（V14）：内层 pdfium 渲染也响应同一停止信号
+                bp.BatchToken = batchToken;     // D（V15）：内层队列作业同样带本批次归属标识
                 var result = bp.Run(new List<PrintJob> { pdfJob });
+                if (result.PendingReview.Count > 0)
+                    throw new PrintCancelledException("已在渲染/提交阶段停止，可能已部分提交（" + job.Name + "）", true);
+                // 停止信号本身不能证明未提交。内层明确留下未提交任务才允许外层续打。
+                if (result.Ok < 1 && result.Fail < 1 && result.Remaining.Count > 0)
+                    throw new PrintCancelledException("已停止：尚未提交（" + job.Name + "）", false);
                 return (result.Ok >= 1, pages);
             }
             finally
@@ -592,7 +637,7 @@ namespace BatchPrintCN
         }
 
         // V3.0：导出改为独立 Worker 子进程（PrintPileWorker.exe）；V3.1：--engine 双引擎；F1：auto 自动解析；64 号：发布态 Worker 位于 bin\ 子目录（双路径探测）
-        private static string ExportToPdf(PrintJob job, string engine, BatchPrinter.LogHandler log)
+        private static string ExportToPdf(PrintJob job, string engine, BatchPrinter.LogHandler log, Func<bool> isCancelled = null)
         {
             string tmpDir = AppPaths.TmpDir;   // V4.1 便携化：程序目录\tmp\
             try { Directory.CreateDirectory(tmpDir); } catch { log("无法创建临时目录：" + tmpDir); return null; }
@@ -613,6 +658,8 @@ namespace BatchPrintCN
             }
             string actual = resolved.StartsWith("minipdf") ? "minipdf" : "com";   // actual 供下方日志与 Worker 参数使用
             log("引擎：" + resolved + "；启动转换子进程静默转 PDF…");
+            string engineName = null;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 var psi = new ProcessStartInfo(worker)
@@ -628,23 +675,36 @@ namespace BatchPrintCN
                 psi.ArgumentList.Add("--out"); psi.ArgumentList.Add(outPath);
                 psi.ArgumentList.Add("--kind"); psi.ArgumentList.Add(kind);
                 psi.ArgumentList.Add("--engine"); psi.ArgumentList.Add(actual);
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                string engineName = null;
                 using (Process p = Process.Start(psi))
                 {
                     if (p == null) { log("转换子进程启动失败。"); return null; }
-                    // v1.2.2 修（2026-11-08 拍板）：管道死锁形态修复——原是"WaitForExit 同步等完再 ReadToEnd"，
-                    // 子进程 stdout 一旦写满管道缓冲就会卡死在写、父进程又等不到它退出，双方互等直到被 90 秒超时误杀。
-                    // 改成先 ReadToEndAsync 把读端任务挂上（管道随读随排空，子进程不再被写满卡住），再 WaitForExit(90000)
-                    //（等待与超时口径一字未改）；超时 Kill 后补 WaitForExit(5000) 让进程句柄与读任务都收干净。
+                    // v1.2.2 修（2026-11-08 拍板）：管道死锁形态修复——先 ReadToEndAsync 挂上读端任务，避免子进程写满管道死锁；
+                    // D（V14）：等待改成分段轮询，用户停止时立即终止转换子进程并清掉半成品，不再等满 90 秒。
                     Task<string> stdout = p.StandardOutput.ReadToEndAsync();
-                    if (!p.WaitForExit(90000))
+                    var wait = System.Diagnostics.Stopwatch.StartNew();
+                    bool exited = false;
+                    while (!exited && wait.ElapsedMilliseconds <= 90000)
+                    {
+                        exited = p.WaitForExit(100);
+                        if (exited) break;
+                        if (isCancelled != null && isCancelled())
+                        {
+                            try { p.Kill(); } catch { }
+                            try { stdout.Wait(5000); } catch { }
+                            try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+                            try { p.WaitForExit(5000); } catch { }
+                            log("转换中已停止：已终止转换子进程。");
+                            throw new PrintCancelledException("已在转换中停止：" + job.Name, false);
+                        }
+                    }
+                    if (!exited)
                     {
                         try { p.Kill(); } catch { }
                         try { stdout.Wait(5000); } catch { }   // Kill 后管道关闭，读任务必然完成/失败；等一下观察掉，不留未观察任务异常
                         log("转换子进程超时（90 秒），已终止该任务。提示：加密的 Office 文档无法自动转换，请先在 Office/WPS 中解锁后另存，再打印。");
                         return null;
                     }
+                    try { p.WaitForExit(); } catch { }
                     try { engineName = OfficeExport.EngineDisplayName(WorkerEngineName(stdout.Result)); } catch { }
                     log("转换子进程退出码：" + p.ExitCode);
                 }
@@ -657,6 +717,10 @@ namespace BatchPrintCN
                     d.ConvertSeconds = sw.ElapsedMilliseconds / 1000.0;
                 }
                 return made ? outPath : null;
+            }
+            catch (PrintCancelledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -687,8 +751,25 @@ namespace BatchPrintCN
         private PrintOptions _eff;   // F5（V4.4）：当前 job 的生效参数（PrintOne 里解析，跑完清空）
         private readonly Func<string, string> _askPassword;   // 加密 PDF 密码回调（返回 null/空 = 取消该文件）
         public volatile bool CancelRequested;
+        /// <summary>D（V14）：额外的停止探针（供内层 Office→PDF 打印与外层共用同一停止信号）。</summary>
+        public Func<bool> CancelProbe;
+        /// <summary>D（V15）：本批次唯一归属标识，写入队列文档名（[PP:…]），撤回队列作业时只认该标识。</summary>
+        public string BatchToken;
+        /// <summary>当前文件是否已进入提交/渲染阶段（停止时据此区分“未提交”与“待核对”）。</summary>
+        private bool _currentMayHaveSubmitted;
         public string ConverterEngine = "com";   // V3.1：目标转换引擎（com / minipdf），由 UI 按设置注入
         public Action<PrintProgress> Progress;   // V4.2.3 G2：结构化进度回调（null 安全；日志文案仍照旧写）
+
+        private bool StopRequested
+        {
+            get { return CancelRequested || (CancelProbe != null && CancelProbe()); }
+        }
+
+        private string DocumentNameFor(PrintJob job)
+        {
+            string name = job.DisplayName ?? job.Name;
+            return PrinterQueue.AttachOwnerToken(name, BatchToken);
+        }
 
         public BatchPrinter(string printer, PrintOptions options, LogHandler log, Action<int> onJobDone)
             : this(printer, options, log, onJobDone, null) { }
@@ -743,9 +824,12 @@ namespace BatchPrintCN
         {
             int ok = 0, fail = 0, done = 0;
             var records = new List<PrintRecord>();
-            foreach (PrintJob job in jobs)
+            var pendingReview = new List<PrintJob>();
+            int nextIndex = 0;
+            for (int index = 0; index < jobs.Count; index++)
             {
-                if (CancelRequested) { _log("已由用户请求停止，剩余任务不再发送。"); break; }
+                PrintJob job = jobs[index];
+                if (StopRequested) { _log("已由用户请求停止，剩余任务不再发送。"); nextIndex = index; break; }
                 string actualEngine = ActualEngine(job);
                 var rec = new PrintRecord
                 {
@@ -757,6 +841,7 @@ namespace BatchPrintCN
                     Engine = actualEngine,
                     SourceFolder = SafeGetDir(job.FilePath)   // V4.2：源文件目录入历史
                 };
+                _currentMayHaveSubmitted = false;
                 try
                 {
                     // A-1（V4.4 修整）：这里取的是"该文件的生效摘要"，不是全局摘要——E 属性在 _eff 赋值前会退回全局，
@@ -765,7 +850,11 @@ namespace BatchPrintCN
                         + (job.Override != null && job.Override.HasAny ? "，本文件自定义参数：" + EffectiveOptions.Resolve(_opt, job.Override).Summary() : "") + "）");
                     Report(PrintStage.Started, rec, job, null);
                     rec.Pages = PrintOne(job);
+                    // 最后一页渲染完到驱动返回之间仍可能收到停止和撤回请求，此时不会再有下一页回调。
+                    if (StopRequested) throw new PrintCancelledException("提交结束时收到停止请求", true);
                     rec.Success = true;
+                    rec.Outcome = PrintRecordOutcome.Submitted;
+                    FillPageStats(rec, job);
                     ok++;
                     _log("完成：" + rec.Name);
                     // 45 号·改1：PDF 直入没有"转换完成"这一步，体检就在打印成功后补一次（同样只读、同样只进日志与界面）；
@@ -803,11 +892,36 @@ namespace BatchPrintCN
                         catch { }
                     }
                     Report(PrintStage.Completed, rec, job, null);
+                    records.Add(rec);
+                    done = index + 1;
+                    nextIndex = done;
+                    _onJobDone(done);
+                }
+                catch (Exception ex) when (ex is PrintCancelledException || (!rec.Success && _currentMayHaveSubmitted && StopRequested))
+                {
+                    // 撤回过程中驱动可能抛普通异常，已进入提交的任务同样保留待核对。
+                    bool maySubmitted = _currentMayHaveSubmitted || (ex is PrintCancelledException cex && cex.MayHaveSubmitted);
+                    if (maySubmitted)
+                    {
+                        rec.Success = false;
+                        rec.Outcome = PrintRecordOutcome.Partial;
+                        records.Add(rec);
+                        pendingReview.Add(job);
+                        done = index + 1;
+                        nextIndex = done;
+                        _log("待核对：" + rec.Name + " → " + ex.Message + "（可能已部分提交，请核对后再决定是否重打）");
+                        _onJobDone(done);
+                        break;
+                    }
+                    _log("已停止（当前文件尚未提交，将保留到续打队列）：" + rec.Name);
+                    nextIndex = index;
+                    break;
                 }
                 catch (Exception ex)
                 {
                     fail++;
                     rec.Success = false;
+                    rec.Outcome = PrintRecordOutcome.Failed;
                     _log("失败：" + rec.Name + " → " + ex.Message);
                     if (job.Diag == null || !job.Diag.Silent)
                     {
@@ -819,14 +933,41 @@ namespace BatchPrintCN
                         catch { }
                     }
                     Report(PrintStage.Failed, rec, job, ex.Message);
+                    records.Add(rec);
+                    done = index + 1;
+                    nextIndex = done;
+                    _onJobDone(done);
                 }
-                records.Add(rec);
-                done++;
-                _onJobDone(done);
             }
-            var result = new PrintRunResult { Ok = ok, Fail = fail, Records = records };
-            result.Remaining = jobs.Skip(done).ToList();
+            var result = new PrintRunResult { Ok = ok, Fail = fail, Records = records, PendingReview = pendingReview };
+            result.Remaining = jobs.Skip(nextIndex).ToList();
             return result;
+        }
+
+        /// <summary>V25：按实际生效参数计算源页数/选中页数/每面版数/预计面数（估算，不代表实际出纸）。</summary>
+        private void FillPageStats(PrintRecord rec, PrintJob job)
+        {
+            try
+            {
+                PrintOptions eff = EffectiveOptions.Resolve(_opt, job.Override);
+                rec.SourcePages = rec.Pages;
+                if (job.Kind == DocKind.Image)
+                {
+                    rec.SelectedPages = 1;
+                    rec.PagesPerSheet = 1;
+                    rec.EstimatedSidesPerCopy = 1;
+                }
+                else
+                {
+                    PagePlanResult plan = PrintPlan.Resolve(rec.Pages, job.RangeText, job.PageIndexes, eff);
+                    rec.SelectedPages = plan.PrintableCount;
+                    rec.PagesPerSheet = eff.Booklet ? 2 : PagesPerSheetSafe(eff.PagesPerSheet);
+                    rec.EstimatedSidesPerCopy = plan.PrintableCount > 0
+                        ? PrintPlan.OutputPageCount(plan.PrintableCount, eff) : 0;
+                }
+                rec.EstimatedTotalSides = rec.EstimatedSidesPerCopy * Math.Max(1, job.Copies);
+            }
+            catch { }
         }
 
         // F1：计算该文件实际使用的转换引擎（含自动检测标注；非 Office 文件记 "-"）
@@ -854,9 +995,12 @@ namespace BatchPrintCN
             finally { _eff = null; }
         }
 
+        /// <summary>D（V14）：测试注入点——非 null 时替代 StandardPrintController（模拟渲染/提交阶段，不接触真实打印队列）。</summary>
+        internal Func<PrintController> ControllerFactory;
+
         private void ApplyPrinter(PrintDocument doc, PrintJob job)
         {
-            doc.PrintController = new StandardPrintController();
+            doc.PrintController = ControllerFactory != null ? ControllerFactory() : new StandardPrintController();
             doc.DefaultPageSettings.Margins = new Margins(0, 0, 0, 0);
             if (!string.IsNullOrWhiteSpace(_printer))
             {

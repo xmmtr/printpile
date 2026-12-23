@@ -36,7 +36,25 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
        pdfium.dll 随 Core 的 Content 传递到本工程输出目录。 -->
   <ItemGroup>
     <ProjectReference Include="..\BatchPrintCN.Core\BatchPrintCN.Core.csproj" />
+    <!-- Worker 是独立进程。F5 和 dotnet run 也需要先构建它，但不将它链接进主程序。 -->
+    <ProjectReference Include="..\BatchPrintCN-Worker\BatchPrintCN-Worker.csproj"
+                      ReferenceOutputAssembly="false" Private="false" OutputItemType="ConversionWorker" />
   </ItemGroup>
+  <Target Name="StageConversionWorker" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_WorkerDir>@(ConversionWorker->'%(RootDir)%(Directory)')</_WorkerDir>
+    </PropertyGroup>
+    <Error Condition="'$(_WorkerDir)' == '' Or !Exists('$(_WorkerDir)PrintPileWorker.exe')"
+           Text="PrintPileWorker.exe was not built. Build BatchPrintCN-Worker with the same configuration." />
+    <!-- 只复制运行所需文件，避免带入 Worker 生成的日志、历史和用户设置。 -->
+    <ItemGroup>
+      <_WorkerFiles Include="$(_WorkerDir)PrintPileWorker.exe;$(_WorkerDir)PrintPileWorker.deps.json;$(_WorkerDir)PrintPileWorker.runtimeconfig.json;$(_WorkerDir)*.dll;$(_WorkerDir)*.pdb" />
+      <_WorkerFiles Include="$(_WorkerDir)runtimes\**\*" Prefix="runtimes\" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_WorkerFiles)" DestinationFiles="@(_WorkerFiles->'$(TargetDir)bin\%(Prefix)%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true">
+      <Output TaskParameter="CopiedFiles" ItemName="FileWrites" />
+    </Copy>
+  </Target>
   <!-- V4.2.3 M3：合规文本随工程走（原来每次发布都要手抄进发布目录，容易漏改）；
        版本行仍手工维护，由 selftest 的「版本一致」断言核对。
        73 号令（V1.2.0，D-36）：许可证换成仓库根的 LICENSE（GNU GPLv3 全文），随包一份；

@@ -19,22 +19,47 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace BatchPrintCN
 {
     /// <summary>
-    /// 45 号·改3：预览用的转换产物缓存。
+    /// 45 号·改3 / G（V24）：预览用的转换产物缓存与临时产物生命周期。
     ///
-    /// 口径（需求方拍板"预览复用同一转换引擎与缓存"）：
-    /// · 转换**就调打印那条同一个入口** <see cref="OfficeComPrinter.ConvertToPdfForPreview"/>（同一个 ResolveEngine、
-    ///   同一个 Worker 子进程、同一套参数拼装）——预览看到的 PDF 与打印发出去的是同一份语义；
-    /// · 产物按「源路径 + 最后写入时间 + 长度 + 类型 + 引擎偏好」做键，落在 程序目录\tmp\preview\ 下复用；
-    ///   源文件一改，键就变，不会拿旧产物糊弄；
-    /// · **打印路径不读这里的缓存**（红线：打印行为零改动）——所以"第二次预览不再转换"成立，
-    ///   而"预览后点开始打印"仍会按原流程转换一次。这一条已写进 00-项目说明的报备。
+    /// 口径：
+    /// · 转换调用打印同一条入口 <see cref="OfficeComPrinter.ConvertToPdfForPreview"/>；
+    /// · 正常产物按「源路径 + 最后写入时间 + 长度 + 类型 + 引擎偏好」缓存到 tmp\preview\；
+    /// · G（V24）：缓存复制失败时，本次转换的临时产物登记为按需租约，返回给预览继续可读；
+    ///   同一键的多个预览窗口共享同一临时文件（引用计数），最后一个窗口关闭后才删除临时文件，源文件永不改动；
+    /// · 打印路径不读这里（打印行为不受影响）。
     /// </summary>
     internal static class PreviewCache
     {
+        /// <summary>预览产物租约：释放时临时产物引用计数减一，归零后清理；缓存/源文件路径释放时不做删除。</summary>
+        internal sealed class Lease : IDisposable
+        {
+            public string Path { get; }
+            private Action _release;
+            internal Lease(string path, Action release) { Path = path; _release = release; }
+            public void Dispose()
+            {
+                Action r = Interlocked.Exchange(ref _release, null);
+                if (r != null) r();
+            }
+        }
+
+        private sealed class FallbackEntry
+        {
+            public string Path;
+            public int Refs;
+        }
+
+        private static readonly object Sync = new object();
+        private static readonly Dictionary<string, FallbackEntry> Fallbacks = new Dictionary<string, FallbackEntry>(StringComparer.Ordinal);
+
+        /// <summary>G 测试注入点：非 null 时替代真实转换（返回一个临时 PDF 路径），不启动 Office/Worker。</summary>
+        internal static Func<PrintJob, string, string> ConvertOverride;
+
         /// <summary>目录：tmp\preview\（启动清扫只删 tmp 根下的文件，不动这个子目录）。</summary>
         private static string Dir
         {
@@ -53,11 +78,18 @@ namespace BatchPrintCN
                 : SettingsService.ConverterEngine == ConverterEngine.Com ? "com" : "auto";
         }
 
-        /// <summary>
-        /// 取该文件"可预览的 PDF"。PDF 直入＝原文件本身；Office/文本＝走打印同一条转换通道（命中缓存则不转）。
-        /// fromCache 如实回报是否复用，界面信息条与断言都看它。失败返回 null 并给 error。
-        /// </summary>
+        /// <summary>兼容入口：取可预览 PDF 路径（缓存命中/源 PDF 永久路径；临时产物由调用方负责保留，不自动删除）。</summary>
         public static string EnsurePdf(PrintJob job, Action<string> log, out bool fromCache, out string error)
+        {
+            Lease lease = AcquirePdf(job, log, out fromCache, out error);
+            return lease != null ? lease.Path : null;
+        }
+
+        /// <summary>
+        /// G（V24）：取得该文件"可预览的 PDF"及租约。PDF 直入＝源文件本身；Office/文本＝转换并缓存；
+        /// 缓存复制失败时返回登记了引用计数的临时文件（关闭预览后由最后一个租约释放清理）。
+        /// </summary>
+        public static Lease AcquirePdf(PrintJob job, Action<string> log, out bool fromCache, out string error)
         {
             fromCache = false;
             error = null;
@@ -66,31 +98,78 @@ namespace BatchPrintCN
                 error = "文件已不在原位";
                 return null;
             }
-            if (job.Kind == DocKind.Pdf) return job.FilePath;
+            if (job.Kind == DocKind.Pdf) return new Lease(job.FilePath, null);
 
             string key = KeyOf(job);
             string cached = Path.Combine(Dir, key + ".pdf");
             if (File.Exists(cached) && SafeLength(cached) > 0)
             {
                 fromCache = true;
-                return cached;
+                return new Lease(cached, null);
+            }
+            lock (Sync)
+            {
+                FallbackEntry existing;
+                if (Fallbacks.TryGetValue(key, out existing) && File.Exists(existing.Path) && SafeLength(existing.Path) > 0)
+                {
+                    existing.Refs++;
+                    return new Lease(existing.Path, () => ReleaseFallback(key));
+                }
             }
 
             if (log != null) log("预览：按打印同一条转换通道出 PDF…");
             string made = null;
-            try { made = OfficeComPrinter.ConvertToPdfForPreview(job, EnginePreference(), m => { if (log != null) log(m); }); }
+            try
+            {
+                var ov = ConvertOverride;
+                made = ov != null ? ov(job, EnginePreference())
+                    : OfficeComPrinter.ConvertToPdfForPreview(job, EnginePreference(), m => { if (log != null) log(m); });
+            }
             catch (Exception ex) { error = ex.Message; return null; }
             if (string.IsNullOrEmpty(made) || !File.Exists(made)) { error = "转换未产出 PDF"; return null; }
             try
             {
                 File.Copy(made, cached, true);
                 fromCache = false;
-                return cached;
+                try { if (made != cached && File.Exists(made)) File.Delete(made); } catch { }
+                return new Lease(cached, null);
             }
-            catch (Exception ex) { error = ex.Message; return made; }        // 存不下也至少把这次产物给预览用
-            finally
+            catch (Exception ex)
             {
-                try { if (made != null && made != cached && File.Exists(made)) File.Delete(made); } catch { }
+                // G（V24）：缓存写不进去也必须能预览本次产物；临时文件登记引用计数，最后一个预览关闭后才删。
+                error = ex.Message;
+                lock (Sync)
+                {
+                    FallbackEntry existing;
+                    if (Fallbacks.TryGetValue(key, out existing) && File.Exists(existing.Path) && SafeLength(existing.Path) > 0)
+                    {
+                        existing.Refs++;
+                        try { if (made != existing.Path && File.Exists(made)) File.Delete(made); } catch { }
+                        return new Lease(existing.Path, () => ReleaseFallback(key));
+                    }
+                    Fallbacks[key] = new FallbackEntry { Path = made, Refs = 1 };
+                }
+                return new Lease(made, () => ReleaseFallback(key));
+            }
+        }
+
+        private static void ReleaseFallback(string key)
+        {
+            string toDelete = null;
+            lock (Sync)
+            {
+                FallbackEntry e;
+                if (!Fallbacks.TryGetValue(key, out e)) return;
+                e.Refs--;
+                if (e.Refs <= 0)
+                {
+                    Fallbacks.Remove(key);
+                    toDelete = e.Path;
+                }
+            }
+            if (toDelete != null)
+            {
+                try { if (File.Exists(toDelete)) File.Delete(toDelete); } catch { }
             }
         }
 
@@ -127,12 +206,7 @@ namespace BatchPrintCN
         /// 产物本身"过期"只意味着"对应的那一版源文件大概率早就不在了"，7 天足够宽。</summary>
         internal const int StaleDays = 7;
 
-        /// <summary>
-        /// v1.2.2 修（2026-11-08 拍板）：清扫 tmp\preview 里 7 天前的旧产物。
-        /// 缘由：预览缓存目录此前被启动清扫豁免（CleanupTmp 只删 tmp 根下的文件）且无任何清理，
-        /// 长期使用会只增不减；按年龄清（不动 7 天内的产物）对当次会话零影响，正在被预览窗口
-        /// 读着的文件也因年龄未到不会被碰。逐文件 try/catch：单个文件删不掉（正被占用）就留给下次。
-        /// </summary>
+        /// <summary>清扫 tmp\preview 里 7 天前的旧产物（暂不清理仍被租约持有的临时产物）。</summary>
         public static void CleanStale()
         {
             try

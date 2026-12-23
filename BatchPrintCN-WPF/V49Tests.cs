@@ -206,7 +206,7 @@ namespace BatchPrintCN
                 // —— ② 注入式跳转：不真开浏览器，但走同一段码路；日志目录确实进了剪贴板 ——
                 string seen = null;
                 FeedbackSite.OpenOverride = u => { seen = u; return true; };
-                var j = FeedbackSite.Open(autoLogs: false);   // 52 号令·返修③：旧行为断言显式走"不自动打包"分支（默认勾选态会真打包直传）
+                var j = FeedbackSite.Open(false);   // 52 号令·返修③：旧行为断言显式走"不自动打包"分支（默认勾选态会真打包直传）
                 string clipNow = "";
                 try { clipNow = Clipboard.ContainsText() ? Clipboard.GetText() : ""; } catch { }
                 sb.AppendLine("— ② 注入跳转：回调收到=" + seen + " BrowserLaunched=" + j.BrowserLaunched
@@ -229,11 +229,11 @@ namespace BatchPrintCN
                 LogPackager.DirectoryOverride = () => sampleDir;
                 long gotBytes = 0;
                 LogPackager.UploadOverride = z => { gotBytes = z.Length; return "feedback-logs/20261006/v100-selftest.zip"; };
-                var jUp = FeedbackSite.Open(autoLogs: true);
+                var jUp = FeedbackSite.OpenAsync(true, p => System.Threading.Tasks.Task.FromResult(true)).GetAwaiter().GetResult();
                 bool upOk = jUp.AutoLogAttempted && jUp.LogPackageKey != null && jUp.Url.Contains("logpkg=")
                     && gotBytes > 0 && gotBytes <= LogPackager.MaxBytes;
                 LogPackager.UploadOverride = z => { throw new IOException("HTTP 503"); };
-                var jUpFail = FeedbackSite.Open(autoLogs: true);
+                var jUpFail = FeedbackSite.OpenAsync(true, p => System.Threading.Tasks.Task.FromResult(true)).GetAwaiter().GetResult();
                 LogPackager.UploadOverride = null;
                 LogPackager.DirectoryOverride = null;
                 try { Directory.Delete(sampleDir, true); } catch { }
@@ -285,7 +285,8 @@ namespace BatchPrintCN
                 // 52 号令·返修③ 就地改判：+4 枚自动打包日志键（勾选/说明/上传成功/上传失败）——共 10 枚
                 var fbAllow = new[] { "s.FbEntryTitle", "s.FbEntryDesc", "s.FbEntryBtn",
                     "s.FbAutoLogsTitle", "s.FbAutoLogsDesc", "s.FbLogPackSent", "s.FbLogPackFailedFmt",
-                    "s.FbCopied", "s.FbCopyFailed", "s.FbOpenFailed" };
+                    "s.FbCopied", "s.FbCopyFailed", "s.FbOpenFailed",
+                    "s.FbLogNotSent", "s.FbPreviewTitle", "s.FbPreviewBodyFmt", "s.FbPreviewQuestion" };
                 foreach (var dict in new[] { "Localization/zh-CN.xaml", "Localization/en-US.xaml" })
                 {
                     var rd = new ResourceDictionary { Source = new Uri(dict, UriKind.Relative) };
@@ -295,8 +296,8 @@ namespace BatchPrintCN
                     var missing = fbAllow.Except(names).ToList();
                     sb.AppendLine("— ④ " + dict + "：s.Fb* 共 " + names.Count + " 枚＝" + string.Join(",", names)
                         + "；越名单=" + extra.Count + " 缺=" + missing.Count);
-                    Check(bad, "修C 退役彻底：" + dict + " 里 s.Fb* 恰好只剩「入口三枚 + 跳转状态三枚 + 自动打包四枚」这 10 枚（直发窗口的 22 枚全清、无死键、中英同一份名单）",
-                        extra.Count == 0 && missing.Count == 0 && names.Count == 10);
+                    Check(bad, "修C 退役彻底：" + dict + " 里 s.Fb* 恰好只剩「入口三枚 + 跳转状态三枚 + 反馈日志确认/预览八枚」这 14 枚（直发窗口的 22 枚全清、无死键、中英同一份名单）",
+                        extra.Count == 0 && missing.Count == 0 && names.Count == 14);
                 }
                 Check(bad, "修C 入口说明与按钮文案已改成\"跳官网\"口径（不再承诺\"发送您填写的内容\"）",
                     Res("s.FbEntryDesc").Contains("官网") || Res("s.FbEntryDesc").ToLowerInvariant().Contains("website"));

@@ -46,7 +46,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="libs\pdfium.dll" Link="pdfium.dll" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="libs\pdfium.dll" Link="pdfium.dll" CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
 
 </Project>

@@ -43,7 +43,7 @@ namespace BatchPrintCN
     /// ContentOverflow（45 号·改1）＝打印成功、但版面体检发现内容超出页面边缘，照原样打会被裁切；
     /// 与 RangeInvalid 同一支黄色、同一套结构化上色机制，同样只是告知——不自动缩放、不代改文档。
     /// </summary>
-    public enum RowStatusKind { Plain, Printing, Done, Failed, RangeInvalid, ContentOverflow }
+    public enum RowStatusKind { Plain, Printing, Done, Failed, RangeInvalid, ContentOverflow, PendingReview }
 
     public class RowVm : System.ComponentModel.INotifyPropertyChanged
     {
@@ -63,7 +63,20 @@ namespace BatchPrintCN
         public string Copies
         {
             get { return _copies; }
-            set { if (_copies != value) { _copies = value; OnProp(nameof(Copies)); } }
+            set
+            {
+                bool changed = _copies != value;
+                _copies = value;
+                // E（V19/V20）：列表列是最新一次明确编辑——旧覆盖对象里的份数不再压住列值。
+                var o = Override;
+                if (o != null && o.Copies.HasValue)
+                {
+                    o.Copies = null;
+                    changed = true;
+                    if (!o.HasAny) { Override = null; OnProp(nameof(IsCustom)); }
+                }
+                if (changed) OnProp(nameof(Copies));  // 预览收到通知时必须能读到最新生效值
+            }
         }
         private string _copies = "1";
 
@@ -73,9 +86,39 @@ namespace BatchPrintCN
         public string RangeText
         {
             get { return _rangeText; }
-            set { if (_rangeText != value) { _rangeText = value; OnProp(nameof(RangeText)); RefreshRangeFeedback(); } }
+            set
+            {
+                bool changed = _rangeText != value;
+                _rangeText = value;
+                var o = Override;
+                if (o != null && !string.IsNullOrWhiteSpace(o.PageRange))
+                {
+                    o.PageRange = null;
+                    changed = true;
+                    if (!o.HasAny) { Override = null; OnProp(nameof(IsCustom)); }
+                }
+                if (changed) { OnProp(nameof(RangeText)); RefreshRangeFeedback(); }
+            }
         }
         private string _rangeText = "";
+
+        internal const int MaxCopies = 999;  // 与 BatchPrinter 创建打印文档时的上限一致
+
+        /// <summary>E（V17–V20）：列表、预览、确认、执行、重试、续打共用的生效值读取口。</summary>
+        public int EffectiveCopies
+        {
+            get
+            {
+                int n;
+                int col = int.TryParse(_copies, out n) && n >= 1 ? n : 1;
+                return Math.Min(MaxCopies, EffectiveOptions.Copies(Override, col));
+            }
+        }
+
+        public string EffectiveRangeText
+        {
+            get { return EffectiveOptions.RangeText(Override, _rangeText); }
+        }
 
         // ===== V4.9 版本内修整·修2/3/4/5：范围反馈（页数列联动 + 聚焦气泡 + 悬停提示 + 无效标红）=====
         /// <summary>本行文件的总页数（0＝未知：Office 文件要到打印时转换才出 PDF；图片恒 1；加密未解 PDF 探不到）。
@@ -91,11 +134,22 @@ namespace BatchPrintCN
         /// <summary>修3/修5：聚焦气泡与悬停提示的完整结论（两处共用这一份，与页数列同一次解析算出）。</summary>
         public string RangeHint { get; private set; }
 
+        private PrintOptions _globalOptionsHint;
+        /// <summary>E（V17–V19）：由主窗注入当前全局/窗口打印设置，使列表提示与预览/执行共用同一套页序解析。</summary>
+        internal void SetGlobalOptionsHint(PrintOptions opts)
+        {
+            _globalOptionsHint = opts;
+            RefreshRangeFeedback();
+        }
+
         /// <summary>范围文本或总页数变化后，一次算完三处呈现（同一事件内，界面靠 PropertyChanged 逐键更新）。</summary>
         private void RefreshRangeFeedback()
         {
             // 口径与打印一致：列里的文本 + 该行逐文件覆盖 → 生效范围（EffectiveOptions.RangeText 是唯一真相）
-            RangeVerdict v = RangeVerdict.Build(EffectiveOptions.RangeText(Override, _rangeText), PageTotal);
+            string range = EffectiveOptions.RangeText(Override, _rangeText);
+            RangeVerdict v = _globalOptionsHint != null && Job != null && Job.Kind != DocKind.Image
+                ? RangeVerdict.Build(range, PageTotal, EffectiveOptions.Resolve(_globalOptionsHint, Override))
+                : RangeVerdict.Build(range, PageTotal);
             RangeState = v.Mark;
             PagesText = PagesTextFor(v);
             RangeHint = HintFor(v);
@@ -137,7 +191,7 @@ namespace BatchPrintCN
             {
                 case RangeMark.Ok: text = L("s.RangeTipOkFmt").Replace("{0}", list).Replace("{1}", v.Valid.ToString()).Replace("{2}", v.Total.ToString()); break;
                 case RangeMark.Partial: text = L("s.RangeTipPartialFmt").Replace("{0}", v.Valid.ToString()).Replace("{1}", list).Replace("{2}", v.Ignored.ToString()); break;
-                case RangeMark.Invalid: text = L("s.RangeTipBadFmt").Replace("{0}", v.Total.ToString()); break;
+                case RangeMark.Invalid: text = v.FilteredEmpty ? L("s.RangeTipFilteredFmt") : L("s.RangeTipBadFmt").Replace("{0}", v.Total.ToString()); break;
                 case RangeMark.UnknownOk: text = L("s.RangeTipUnknownOkFmt").Replace("{0}", list); break;
                 case RangeMark.UnknownBad: text = L("s.RangeTipUnknownBad"); break;
                 default: text = v.TotalKnown ? L("s.RangeTipEmptyFmt").Replace("{0}", v.Total.ToString()) : L("s.RangeTipEmptyUnknown"); break;
@@ -530,6 +584,7 @@ namespace BatchPrintCN
         internal RowVm AddRowForTest(PrintJob job)
         {
             var r = new RowVm(job);
+            r.SetGlobalOptionsHint(_options);
             _rows.Add(r);
             UpdateStatus();
             return r;

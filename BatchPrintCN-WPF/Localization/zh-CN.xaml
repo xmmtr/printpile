@@ -109,7 +109,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
     <sys:String x:Key="s.StatusReady">就绪（列表 {0} 个文件）</sys:String>
     <sys:String x:Key="s.StatusPrinting">正在打印…（共 {0} 个文件）</sys:String>
-    <sys:String x:Key="s.StatusStopping">正在停止…（当前文件打印完即停）</sys:String>
+    <sys:String x:Key="s.StatusStopping">正在停止…（转换/渲染/提交在下一个可取消点停止，已提交部分请核对）</sys:String>
     <sys:String x:Key="s.StatusDone">完成：成功 {0} 个，失败 {1} 个</sys:String>
 
     <sys:String x:Key="s.MsgNoFiles">请先添加要打印的文件。</sys:String>
@@ -148,7 +148,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.AboutTitle">关于</sys:String>
     <sys:String x:Key="s.AboutVersion">版本</sys:String>
     <sys:String x:Key="s.AboutIndependent">本工具为独立开发的中文 Windows 批量打印工具，与 Radixile PrintPool 无代码/资源复用关系。</sys:String>
-    <sys:String x:Key="s.AboutPrivacy">隐私：仅在本机打印，不联网、不上传任何文档内容。</sys:String>
+    <sys:String x:Key="s.AboutPrivacy">隐私：仅在本机打印，不上传任何文档内容；诊断日志默认不发送，仅在本次明确确认后脱敏上传。</sys:String>
     <sys:String x:Key="s.AboutLogs">日志位置</sys:String>
     <sys:String x:Key="s.AboutOpenLog">打开日志</sys:String>
 
@@ -295,7 +295,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
     <!-- ===== V4.9-2：问题反馈（字段与限频＝客户端契约 §2.8；文档内容永不上传） ===== -->
     <sys:String x:Key="s.FbEntryTitle">问题反馈</sys:String>
-    <sys:String x:Key="s.FbEntryDesc">在官网反馈页填写问题或建议；点本按钮会顺带把日志文件夹路径复制到剪贴板，方便上传日志。打印文档内容永不上传</sys:String>
+    <sys:String x:Key="s.FbEntryDesc">打开官网反馈页并尝试复制日志目录路径。默认不上传日志，打印文档不会随反馈发送。</sys:String>
     <sys:String x:Key="s.FbEntryBtn">在官网填写</sys:String>
 
     <!-- ===== V4.9 版本内修整（打印范围反馈·固定行高版）：页数列联动 / 聚焦气泡 / 悬停提示 / 状态列警告 =====
@@ -305,13 +305,13 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.RangeBadShort">未生效</sys:String>
     <sys:String x:Key="s.RangeTipOkFmt">✓ 将打印第 {0} 页，共 {1}/{2} 页</sys:String>
     <sys:String x:Key="s.RangeTipPartialFmt">⚠ {0} 页生效（第 {1} 页），{2} 个页码超出已忽略</sys:String>
-    <sys:String x:Key="s.RangeTipBadFmt">✗ 未识别到有效页码，将按全部 {0} 页打印</sys:String>
+    <sys:String x:Key="s.RangeTipBadFmt">✗ 未识别到有效页码（原文共 {0} 页），无可打印页，不会提交打印</sys:String>
     <sys:String x:Key="s.RangeTipUnknownOkFmt">✓ 写法有效（第 {0} 页），总页数要等打印时转换后才知</sys:String>
-    <sys:String x:Key="s.RangeTipUnknownBad">✗ 未识别到有效页码，将按全部页面打印</sys:String>
+    <sys:String x:Key="s.RangeTipUnknownBad">✗ 未识别到有效页码，转换后也不会有可打印页</sys:String>
     <sys:String x:Key="s.RangeTipEmptyFmt">未填页码范围，将打印全部 {0} 页</sys:String>
     <sys:String x:Key="s.RangeTipEmptyUnknown">未填页码范围，将打印全部页面（总页数等转换后才知）</sys:String>
     <sys:String x:Key="s.RangeTipFullWidth">已自动兼容全角输入</sys:String>
-    <sys:String x:Key="s.StatusRangeInvalidFmt">⚠ 范围无效，已按全部 {0} 页打印</sys:String>
+    <sys:String x:Key="s.StatusRangeInvalidFmt">⚠ 范围无效（原文 {0} 页），无可打印页</sys:String>
     <sys:String x:Key="s.LogRangeIgnored">忽略 {0} 个超范围页码</sys:String>
 
     <!-- ===== V4.9 版本内修整第二批（41 号：托盘 + 单实例 + 反馈跳官网 + 设置页/关于页精简）=====
@@ -389,7 +389,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.PvEdgeBottom">下缘</sys:String>
     <sys:String x:Key="s.PvOverflowLegend">红色斜纹＝超出版心的部分，按原样打印时这里会被裁掉</sys:String>
     <sys:String x:Key="s.PvRenderFailed">该页渲染失败</sys:String>
-    <sys:String x:Key="s.PvNoPages">没有会打印的页面（页码范围里一个有效页码都没有）</sys:String>
+    <sys:String x:Key="s.PvNoPages">没有会打印的页面（仅浏览原文，本文件没有可打印页）</sys:String>
     <sys:String x:Key="s.PvConvertingHint">正在按打印的同一条转换引擎出 PDF（首次预览要等一会儿）…</sys:String>
     <sys:String x:Key="s.PvQueuedFmt">预览后加入打印队列：{0}</sys:String>
     <sys:String x:Key="s.PvScanFailedFmt">版面体检未完成：{0}——不代表没有超界</sys:String>
@@ -429,10 +429,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.UpBtnFolder">打开所在文件夹</sys:String>
     <sys:String x:Key="s.UpOpening">正在打开安装程序…</sys:String>
     <!-- ===== 52 号令·返修③（2026-10-06）：反馈自动打包日志（中英逐枚成对） ===== -->
-    <sys:String x:Key="s.FbAutoLogsTitle">反馈时自动打包日志上传</sys:String>
-    <sys:String x:Key="s.FbAutoLogsDesc">日志包含打印文件名等本地信息，仅用于问题定位；取消勾选则不自动上传。</sys:String>
-    <sys:String x:Key="s.FbLogPackSent">已自动附带运行日志包（在反馈页提交后与反馈单一并送达）。</sys:String>
-    <sys:String x:Key="s.FbLogPackFailedFmt">日志包没能自动上传（{0}）；仍可打开反馈页手动附上日志文件。</sys:String>
+    <sys:String x:Key="s.FbAutoLogsTitle">附加诊断日志（发送前预览并确认）</sys:String>
+    <sys:String x:Key="s.FbAutoLogsDesc">勾选后可预览日志清单与样例。每次确认后仅发送一次。自动脱敏可能遗漏文件名、路径或打印机名。</sys:String>
+    <sys:String x:Key="s.FbLogPackSent">已附带脱敏运行日志包（本次确认后仅发送一次；在反馈页提交后与反馈单一并送达）。</sys:String>
+    <sys:String x:Key="s.FbLogPackFailedFmt">日志包没能上传（{0}）；本次不会再试，仍可打开反馈页继续填写。</sys:String>
     <sys:String x:Key="s.HistoryLimitUnlimited">无限制</sys:String>
     <sys:String x:Key="s.HistoryCapHint">（已达 200 条显示上限，更早记录仍保留；把档位切到「无限制」即可全部看到）</sys:String>
     <!-- ===== 52 号令·步骤 4（2026-10-06）：主题引擎（中英逐枚成对） ===== -->
@@ -492,9 +492,9 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.WatchDlgBadTime">生效时段要按 24 小时制写成 HH:mm（例如 09:00 与 18:00），或勾「全天打印」。</sys:String>
     <sys:String x:Key="s.WatchDlgPrinter">目标打印机</sys:String>
     <sys:String x:Key="s.WatchDlgTemplate">打印模板</sys:String>
-    <sys:String x:Key="s.WatchDlgAction">打印后</sys:String>
-    <sys:String x:Key="s.WatchDlgMoveLabel">移动到「已完成」子文件夹</sys:String>
-    <sys:String x:Key="s.WatchDlgActionHint">本功能不删除任何文件；移动没成功就原地保留并记一条日志。</sys:String>
+    <sys:String x:Key="s.WatchDlgAction">提交后</sys:String>
+    <sys:String x:Key="s.WatchDlgMoveLabel">提交成功后移动到「已完成」子文件夹</sys:String>
+    <sys:String x:Key="s.WatchDlgActionHint">本功能不删除任何文件；归档依据是已成功提交到打印队列（不代表设备已确认出纸）；移动没成功就原地保留并记一条日志。</sys:String>
     <!-- 72 号令：目录保护与运行提示（红线：绝不打印写了一半的文件、绝不删除；10 枚成对） -->
     <sys:String x:Key="s.WatchErrEmpty">请先选择要监视的文件夹。</sys:String>
     <sys:String x:Key="s.WatchErrMissing">这个文件夹打不开或已不存在，请重新选择。</sys:String>
@@ -504,8 +504,11 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.WatchUnnamed">未命名</sys:String>
     <sys:String x:Key="s.WatchNoPrinter">没有可用打印机，这一份未打印</sys:String>
     <sys:String x:Key="s.WatchFollowGlobal">跟随全局参数</sys:String>
-    <sys:String x:Key="s.WatchLogFired">来源＝监视（{1}）：{0} → 打到 {3}（{2}）</sys:String>
+    <sys:String x:Key="s.WatchLogFired">来源＝监视（{1}）：{0} → 提交到 {3}（{2}）</sys:String>
     <sys:String x:Key="s.WatchFireFailed">监视入队失败：</sys:String>
+    <sys:String x:Key="s.WatchPrintFailed">监视打印未成功：{0}（未归档）</sys:String>
+    <sys:String x:Key="s.WatchPrintCancelled">监视打印已取消或停止：{0}（未归档）</sys:String>
+    <sys:String x:Key="s.WatchPrintUnknown">监视打印结果不明：{0}（未归档，请核对）</sys:String>
     <!-- ===== 73 号令（V1.2.0，D-36 推翻 D-24）：全面 free & open（许可证改 GNU GPLv3）——码制、验签、
          限时体验与功能上限整体拆除，相关 41 枚键中英成对下架；下面 6 枚是新的「功能一览」与开源声明。 ===== -->
     <sys:String x:Key="s.AboutLicenseLine">本软件以 GNU GPLv3 开源发布，全部功能免费开放；许可全文见程序目录 licenses\LICENSE。</sys:String>
@@ -528,4 +531,46 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
     <sys:String x:Key="s.PsSumBooklet">小册子</sys:String>
     <sys:String x:Key="s.PsSumPreview">示意</sys:String>
     <sys:String x:Key="s.PsSumSourceFmt">纸盒:{0}</sys:String>
+
+    <sys:String x:Key="s.StatusPendingReview">待核对（可能已部分提交）</sys:String>
+    <sys:String x:Key="s.LogPendingReview">部分提交待核对：{0}（不会自动续打，请核对后手动重试）</sys:String>
+    <sys:String x:Key="s.LogQueueCancelledOwned">已撤回本批次队列作业 {0} 个（其他作业均保留）</sys:String>
+    <sys:String x:Key="s.LogStopQueueUnconfirmed">无法可靠确认队列作业归属，未撤回无标识或其他批次作业；已停止发送，已提交部分请核对</sys:String>
+    <sys:String x:Key="s.ToastPendingReview">有 {0} 个文件可能已部分提交，已标为「待核对」，请核对后再决定是否重试。</sys:String>
+
+    <sys:String x:Key="s.StatusNoPrintable">无可打印页（不会提交）</sys:String>
+    <sys:String x:Key="s.StatusNoPrintableFiltered">筛选后无可打印页（不会提交）</sys:String>
+    <sys:String x:Key="s.LogNoPrintable">跳过「{0}」：没有可打印页，不会提交（修正页码/奇偶/版式后再开始）</sys:String>
+    <sys:String x:Key="s.LogNoPrintableAll">没有可提交的文件：所选文件都无可打印页</sys:String>
+    <sys:String x:Key="s.MsgNoPrintable">所选文件都没有可打印页，未提交打印。请修正页码范围/奇偶页/小册子设置后再试。</sys:String>
+    <sys:String x:Key="s.PlanNoPrintable">无可打印页（不会提交）</sys:String>
+    <sys:String x:Key="s.PlanNoPrintableCountFmt">⚠ {0} 个文件无可打印页，确认后不会提交它们。</sys:String>
+    <sys:String x:Key="s.PvBrowseOnlyFmt">仅浏览原文，本文件没有可打印页（{0}）</sys:String>
+    <sys:String x:Key="s.PvReasonRangeInvalid">页码范围里没有有效页码</sys:String>
+    <sys:String x:Key="s.PvReasonFilteredEmpty">奇偶页/版式筛选后没有可打印页</sys:String>
+    <sys:String x:Key="s.PvRangeNone">无可打印页（仅浏览原文）</sys:String>
+    <sys:String x:Key="s.PvRangeBookletFmt">小册子拼版 {0} 页 / {1} 个版位（含空白补位）</sys:String>
+    <sys:String x:Key="s.PvBlankPage">空白补位页</sys:String>
+
+    <sys:String x:Key="s.ColPagesSourceSelected">源/选页</sys:String>
+    <sys:String x:Key="s.ColEstimate">预计面数</sys:String>
+    <sys:String x:Key="s.HistoryPagesTip">源页数/选中页数（旧记录可能只有源页数）</sys:String>
+    <sys:String x:Key="s.HistoryEstimateTip">预计面数（估算，按每面版数与份数计算，不代表设备实际出纸）</sys:String>
+    <sys:String x:Key="s.HistoryEstimateFmt">{0}版×{1}份≈{2}面</sys:String>
+    <sys:String x:Key="s.HistoryEstimateTipFmt">每份预计 {0} 面 × {1} 份 = 预计 {2} 面（每面 {3} 版；估算值，不代表设备实际出纸）</sys:String>
+    <sys:String x:Key="s.RangeTipFilteredFmt">✗ 奇偶页/版式筛选后没有可打印页，不会提交打印</sys:String>
+
+    <sys:String x:Key="s.FbLogNotSent">本次未上传日志（已取消或未确认），仍已打开反馈页。</sys:String>
+    <sys:String x:Key="s.FbPreviewTitle">发送前确认诊断日志</sys:String>
+    <sys:String x:Key="s.FbPreviewBodyFmt">本次附件包含 {0} 个应用日志文件，压缩后共 {1} 字节。
+{2}
+
+脱敏样例：
+{3}</sys:String>
+    <sys:String x:Key="s.FbPreviewQuestion">以上仅为样例。日志中仍可能含有文件名、路径或打印机名。确认发送这份日志包吗？</sys:String>
+
+    <sys:String x:Key="s.ImportSummaryFmt">导入结果：加入 {0} 个；跳过重复 {1}、不支持格式 {2}、无权限/读不出 {3}、路径不存在 {4}。</sys:String>
+    <sys:String x:Key="s.ImportConfirm">是否继续加入这些文件？</sys:String>
+    <sys:String x:Key="s.ImportConfirmTitle">确认导入</sys:String>
+    <sys:String x:Key="s.ImportCancelled">已取消本次导入，未加入任何文件。</sys:String>
 </ResourceDictionary>

@@ -51,7 +51,7 @@ namespace BatchPrintCN
         // 52 号令·步骤 4：主题名（ThemeService 的主题选择；旧配置迁移：Theme=dark→深色、light→浅色）。
         private static string _themeName;
         // 52 号令·返修③：问题反馈自动打包日志上传（默认开，用户可关）。缺键＝开（老配置升级不改行为）。
-        private static bool _feedbackAutoLogs = true;
+        private static bool _feedbackAutoLogs = false;   // F（V21）：默认不附加日志
         // v1.2.2 功能（2026-11-13 老板需求）：虚拟打印机保存位置——自定义目录（null＝默认便携目录）＋打印前询问开关（null＝默认询问）
         private static string _printoutDir;
         private static bool? _askPrintoutEveryTime;
@@ -204,7 +204,7 @@ namespace BatchPrintCN
 
         // ===== 52 号令·返修③：反馈自动打包日志 =====
 
-        /// <summary>问题反馈时是否自动打包日志上传（默认开；缺键/空按开）。</summary>
+        /// <summary>问题反馈时是否请求附加诊断日志（默认关；无本次确认仍不会上传）。</summary>
         public static bool FeedbackAutoLogs { get { return _feedbackAutoLogs; } }
 
         // ===== 52 号令·步骤 4：主题名 =====
@@ -302,7 +302,7 @@ namespace BatchPrintCN
             public bool? AutoCheckUpdate { get; set; }  // 49 号·版2：自动检查更新（**可空**——老配置无此键要按默认开，非空 bool 会被 JSON 默认成 false 就反了）
             public string LastAutoCheckUtc { get; set; }  // 49 号·版2：上次自动检查发起时刻（ISO UTC 字符串，缺键＝从没查过）
             public string UpdateChannel { get; set; }     // 49 号·版3：更新渠道 stable|preview（缺键＝正式版）
-            public bool? FeedbackAutoLogs { get; set; }   // 52 号令·返修③：反馈自动打包日志（**可空**——缺键按默认开，同 AutoCheckUpdate 口径）
+            public bool? FeedbackAutoLogs { get; set; }   // F（V21）：附加诊断日志（**可空**——缺键按默认关；旧配置 true 也只是勾选，仍需本次确认才上传）
             public string ThemeName { get; set; }         // 52 号令·步骤 4：主题名（缺键＝旧 Theme 键迁移）
             public bool AutoStart { get; set; }           // 80 号令（V1.2.1）：开机自启动意图（缺键＝false，正是默认关；回写一律带上）
             public string PrintoutDir { get; set; }       // v1.2.2 功能（2026-11-13）：虚拟打印机保存目录（缺键＝默认便携目录）
@@ -345,7 +345,7 @@ namespace BatchPrintCN
                     _lastAutoCheckUtc = string.IsNullOrWhiteSpace(p.LastAutoCheckUtc) ? null : p.LastAutoCheckUtc.Trim();
                     _updateChannel = ParseChannel(p.UpdateChannel);
                     // 52 号令·返修③：老配置无此键＝开（ParseAutoCheck 同款口径）
-                    _feedbackAutoLogs = p.FeedbackAutoLogs ?? true;
+                    _feedbackAutoLogs = p.FeedbackAutoLogs ?? false;   // F（V21）：新配置/缺键默认只打开反馈网页，不自动附加日志
                     _autoStart = p.AutoStart;   // 80 号令：老配置无此键 → JSON 给 false，正是"默认关"，不需要可空兜底
                     _themeName = string.IsNullOrWhiteSpace(p.ThemeName) ? null : p.ThemeName.Trim();
                     // v1.2.2 功能（2026-11-13）：虚拟打印机保存位置两枚新键。老配置无键 → 目录＝默认便携目录、询问＝开（不改变既有行为）

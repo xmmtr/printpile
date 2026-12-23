@@ -83,7 +83,12 @@ CREATE TABLE IF NOT EXISTS print_history (
     time TEXT NOT NULL,
     printer TEXT NOT NULL DEFAULT '',
     engine TEXT NOT NULL DEFAULT '',
-    folder TEXT NOT NULL DEFAULT ''
+    folder TEXT NOT NULL DEFAULT '',
+    source_pages INTEGER NOT NULL DEFAULT 0,
+    selected_pages INTEGER NOT NULL DEFAULT 0,
+    pages_per_sheet INTEGER NOT NULL DEFAULT 0,
+    est_sides_per_copy INTEGER NOT NULL DEFAULT 0,
+    est_total_sides INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS print_templates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,6 +112,18 @@ CREATE INDEX IF NOT EXISTS idx_history_printer ON print_history(printer);";
                 {
                     cmd.CommandText = "ALTER TABLE print_history ADD COLUMN folder TEXT NOT NULL DEFAULT ''";
                     cmd.ExecuteNonQuery();
+                }
+            }
+            // V25：旧库补页数/版数统计列（只增不改；旧记录保持 0＝未知，不伪造历史数据）
+            foreach (string col in new[] { "source_pages", "selected_pages", "pages_per_sheet", "est_sides_per_copy", "est_total_sides" })
+            {
+                if (!HasColumn(conn, "print_history", col))
+                {
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = "ALTER TABLE print_history ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0";
+                        cmd.ExecuteNonQuery();
+                    }
                 }
             }
             // 68 号 T1：旧库补 builtin 列（内置默认模板标记，1＝内置、不吃免费版 5 个自建名额）
@@ -197,7 +214,7 @@ CREATE INDEX IF NOT EXISTS idx_history_printer ON print_history(printer);";
                         conn.Open();
                         using (var cmd = conn.CreateCommand())
                         {
-                            cmd.CommandText = "INSERT INTO print_history(name, ext, copies, pages, success, time, printer, engine, folder) VALUES($n,$e,$c,$p,$s,$t,$r,$g,$f)";
+                            cmd.CommandText = "INSERT INTO print_history(name, ext, copies, pages, success, time, printer, engine, folder, source_pages, selected_pages, pages_per_sheet, est_sides_per_copy, est_total_sides) VALUES($n,$e,$c,$p,$s,$t,$r,$g,$f,$sp,$sel,$pps,$spc,$stt)";
                             cmd.Parameters.AddWithValue("$n", r.Name ?? "");
                             cmd.Parameters.AddWithValue("$e", r.Ext ?? "");
                             cmd.Parameters.AddWithValue("$c", r.Copies);
@@ -207,6 +224,11 @@ CREATE INDEX IF NOT EXISTS idx_history_printer ON print_history(printer);";
                             cmd.Parameters.AddWithValue("$r", r.Printer ?? "");
                             cmd.Parameters.AddWithValue("$g", r.Engine ?? "-");
                             cmd.Parameters.AddWithValue("$f", r.SourceFolder ?? "");   // V4.2：源文件目录
+                            cmd.Parameters.AddWithValue("$sp", r.SourcePages > 0 ? r.SourcePages : r.Pages);
+                            cmd.Parameters.AddWithValue("$sel", r.SelectedPages);
+                            cmd.Parameters.AddWithValue("$pps", r.PagesPerSheet);
+                            cmd.Parameters.AddWithValue("$spc", r.EstimatedSidesPerCopy);
+                            cmd.Parameters.AddWithValue("$stt", r.EstimatedTotalSides);
                             cmd.ExecuteNonQuery();
                         }
                     }
@@ -226,6 +248,51 @@ CREATE INDEX IF NOT EXISTS idx_history_printer ON print_history(printer);";
             public string Printer { get; set; }
             public string Engine { get; set; }
             public string Folder { get; set; }   // V4.2：所在文件夹（旧记录为空串，UI 显示 "—"）
+            // V25：源页数/选中页数/每面版数/预计面数（旧记录为 0＝未知，显示“—”）
+            public int SourcePages { get; set; }
+            public int SelectedPages { get; set; }
+            public int PagesPerSheet { get; set; }
+            public int EstimatedSidesPerCopy { get; set; }
+            public int EstimatedTotalSides { get; set; }
+            public int EffectiveSourcePages { get { return SourcePages > 0 ? SourcePages : Pages; } }
+            public string PagesDetailText
+            {
+                get
+                {
+                    string src = EffectiveSourcePages > 0 ? EffectiveSourcePages.ToString() : "—";
+                    string sel = SelectedPages > 0 ? SelectedPages.ToString() : "—";
+                    return src + "/" + sel;
+                }
+            }
+            public string PerSheetText { get { return PagesPerSheet > 0 ? PagesPerSheet.ToString() : "—"; } }
+            public string EstimateText
+            {
+                get
+                {
+                    if (EstimatedTotalSides <= 0 || PagesPerSheet <= 0) return "—";
+                    string fmt = Res("s.HistoryEstimateFmt") ?? "{0}版×{1}份≈{2}面(估)";
+                    return fmt.Replace("{0}", PagesPerSheet.ToString())
+                              .Replace("{1}", Math.Max(1, Copies).ToString())
+                              .Replace("{2}", EstimatedTotalSides.ToString());
+                }
+            }
+            public string EstimateTip
+            {
+                get
+                {
+                    if (EstimatedTotalSides <= 0) return "";
+                    string fmt = Res("s.HistoryEstimateTipFmt") ?? "每份预计 {0} 面 × {1} 份 = 预计 {2} 面（按每面 {3} 版计算；不代表设备实际出纸）";
+                    return fmt.Replace("{0}", EstimatedSidesPerCopy.ToString())
+                              .Replace("{1}", Math.Max(1, Copies).ToString())
+                              .Replace("{2}", EstimatedTotalSides.ToString())
+                              .Replace("{3}", PagesPerSheet.ToString());
+                }
+            }
+            private static string Res(string key)
+            {
+                try { return System.Windows.Application.Current?.TryFindResource(key) as string; }
+                catch { return null; }
+            }
             /// <summary>
             /// V4.5-2（决2，需求方 2026-09-25 拍板）：状态文案改走结构化口径 —— 判定只看 Success 布尔，
             /// 文字按当前界面语言取资源键（中文「成功/失败」、英文「Success/Failed」），
@@ -283,7 +350,7 @@ CREATE INDEX IF NOT EXISTS idx_history_printer ON print_history(printer);";
                         conn.Open();
                         using (var cmd = conn.CreateCommand())
                         {
-                            var sql = "SELECT name,ext,copies,pages,success,time,printer,engine,folder FROM print_history WHERE 1=1";
+                            var sql = "SELECT name,ext,copies,pages,success,time,printer,engine,folder,source_pages,selected_pages,pages_per_sheet,est_sides_per_copy,est_total_sides FROM print_history WHERE 1=1";
                             if (!string.IsNullOrWhiteSpace(printerFilter)) { sql += " AND printer=$p"; cmd.Parameters.AddWithValue("$p", printerFilter); }
                             if (range == "today") sql += " AND time >= date('now','localtime')";
                             else if (range == "week") sql += " AND time >= datetime('now','localtime','-7 days')";
@@ -305,7 +372,12 @@ CREATE INDEX IF NOT EXISTS idx_history_printer ON print_history(printer);";
                                         Time = DateTime.TryParse(rd.GetString(5), out var t) ? t : DateTime.MinValue,
                                         Printer = rd.GetString(6),
                                         Engine = rd.GetString(7),
-                                        Folder = rd.IsDBNull(8) ? "" : rd.GetString(8)   // V4.2
+                                        Folder = rd.IsDBNull(8) ? "" : rd.GetString(8),   // V4.2
+                                        SourcePages = rd.IsDBNull(9) ? 0 : rd.GetInt32(9),
+                                        SelectedPages = rd.IsDBNull(10) ? 0 : rd.GetInt32(10),
+                                        PagesPerSheet = rd.IsDBNull(11) ? 0 : rd.GetInt32(11),
+                                        EstimatedSidesPerCopy = rd.IsDBNull(12) ? 0 : rd.GetInt32(12),
+                                        EstimatedTotalSides = rd.IsDBNull(13) ? 0 : rd.GetInt32(13)
                                     });
                                 }
                             }

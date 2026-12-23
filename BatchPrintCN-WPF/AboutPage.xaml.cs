@@ -38,7 +38,7 @@ namespace BatchPrintCN
             BuildText.Text = BuildInfoText();
             UpdateDescText.Text = VersionedDesc();
             TglAutoCheck.IsChecked = SettingsService.AutoCheckUpdate;
-            CbkAutoLogs.IsChecked = SettingsService.FeedbackAutoLogs;   // 52 号令·返修③：默认勾、可关、持久化
+            CbkAutoLogs.IsChecked = SettingsService.FeedbackAutoLogs;   // F（V21）：是否请求附加诊断日志（默认关；仍需本次确认才上传）
             // 52 号令·返修②：更新渠道卡已整卡移除（不再向用户暴露 stable/preview），UpdateChannel 逻辑锁定 stable。
             _wiring = false;
 
@@ -103,7 +103,9 @@ namespace BatchPrintCN
                 string date = "";
                 try
                 {
-                    string file = asm.Location;
+                    // 单文件发布的程序集没有独立路径，此时读取应用宿主的时间。
+                    string file = System.IO.Path.Combine(AppContext.BaseDirectory, asm.GetName().Name + ".dll");
+                    if (!System.IO.File.Exists(file)) file = Environment.ProcessPath;
                     if (!string.IsNullOrWhiteSpace(file) && System.IO.File.Exists(file))
                         date = System.IO.File.GetLastWriteTime(file).ToString("yyyy-MM-dd");
                 }
@@ -376,9 +378,29 @@ namespace BatchPrintCN
         // v1.2.2 修（2026-11-08 拍板）：改 async 事件处理器＋await——勾选"自动打包日志"时日志包上传
         // 原来经 FeedbackSite 的 GetAwaiter().GetResult() 把 UI 线程同步堵死；现在等上传期间界面照常响应
         //（照本页 OnCheckUpdate/CheckNowAsync 的既有 async 用法；结果呈现仍走同一段 ShowFeedbackJump）。
+        /// <summary>F（V21）：发送前确认预览的注入点（自检直接替换，不弹模态）。</summary>
+        internal static Func<LogPackager.Preview, bool> PreviewConfirmOverride;
+
+        private bool ConfirmLogPreview(LogPackager.Preview preview)
+        {
+            var ov = PreviewConfirmOverride;
+            if (ov != null) return ov(preview);
+            string files = preview != null && preview.Files != null ? string.Join("\n", preview.Files) : "";
+            string body = L("s.FbPreviewBodyFmt")
+                .Replace("{0}", (preview != null ? preview.FileCount : 0).ToString())
+                .Replace("{1}", (preview != null ? preview.Attachment.Size : 0).ToString())
+                .Replace("{2}", files)
+                .Replace("{3}", preview != null ? (preview.SampleText ?? "") : "");
+            return MessageBox.Show(Window.GetWindow(this), body + "\n\n" + L("s.FbPreviewQuestion"),
+                L("s.FbPreviewTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+        }
+
         private async void OnFeedback(object sender, RoutedEventArgs e)
         {
-            ShowFeedbackJump(await FeedbackSite.OpenAsync(CbkAutoLogs == null || CbkAutoLogs.IsChecked == true));
+            bool attach = CbkAutoLogs != null && CbkAutoLogs.IsChecked == true;
+            var jump = await FeedbackSite.OpenAsync(attach, preview =>
+                System.Threading.Tasks.Task.FromResult(ConfirmLogPreview(preview)));
+            ShowFeedbackJump(jump);
         }
 
         private void OnAutoLogsChanged(object sender, RoutedEventArgs e)
@@ -396,8 +418,10 @@ namespace BatchPrintCN
                 note = L("s.FbOpenFailed").Replace("{0}", j.Url ?? "");
             else if (j.LogPackageKey != null)
                 note = L("s.FbLogPackSent");   // 打包上传成功（URL 已带 logpkg）
-            else if (j.AutoLogAttempted && j.UploadError != null)
+            else if (j.UploadError != null)
                 note = L("s.FbLogPackFailedFmt").Replace("{0}", j.UploadError ?? "");
+            else if (j.LogAttachmentRequested && (j.LogUploadCancelled || j.ConfirmationRequired))
+                note = L("s.FbLogNotSent");
             else
                 note = j.LogPathCopied ? L("s.FbCopied") : L("s.FbCopyFailed").Replace("{0}", j.LogDirectory ?? "");
             if (FeedbackNoteText != null)

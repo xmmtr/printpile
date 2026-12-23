@@ -18,6 +18,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -80,6 +81,7 @@ namespace BatchPrintCN
         private TextBox _pCopies, _pRange;
         private Button _pReset;
         private bool _loading;              // 回填期间的控件事件不回写（与 RowParamsPanel 同口径，防自激）
+        private bool _copiesEdited, _rangeEdited;
         /// <summary>自检取用：编辑条七枚控件（顺序＝双面/色彩/纸张/方向/缩放/份数/范围）。</summary>
         internal Control[] PvEditorsForTest
         { get { return new Control[] { _pDuplex, _pColor, _pPaper, _pOrient, _pScale, _pCopies, _pRange }; } }
@@ -103,6 +105,21 @@ namespace BatchPrintCN
         private bool _fromCache;
         private int _shown = -1;
         private bool _busy;
+        // G（V23/V24）：预览 PDF 租约（临时产物关闭后清理）与缩略图惰性分批渲染
+        private PreviewCache.Lease _pdfLease;
+        private bool _closed;
+        private readonly List<Border> _thumbBorders = new List<Border>();
+        private readonly Queue<int> _thumbPending = new Queue<int>();
+        private System.Windows.Threading.DispatcherTimer _thumbTimer;
+        private int _thumbVersion;
+        private string _thumbSignature;
+        private bool _thumbsBuilt;
+        private int _thumbRendered;
+        private const int ThumbInitialBatch = 8;
+        private const int ThumbBatchPerTick = 4;
+        // E（V17–V19）：统一页序解析结果与“仅浏览原文”状态
+        private PagePlanResult _plan;
+        private bool _browseOnly;
 
         /// <summary>本行是不是图片文件（v1.2.2 修：图片走直渲链路，不进转换）。</summary>
         private bool IsImageJob { get { return _row != null && _row.Job != null && _row.Job.Kind == DocKind.Image; } }
@@ -111,8 +128,14 @@ namespace BatchPrintCN
         internal string ChipsText { get { return _chips == null ? null : _chips.Text; } }
         /// <summary>自检取用：警告条文本（空＝没警告）。</summary>
         internal string WarnText { get { return _warnText == null ? "" : _warnText.Text; } }
-        /// <summary>自检取用：这次预览会显示哪几页（0-based，按打印页序）。</summary>
+        /// <summary>自检取用：这次预览会显示哪几页（0-based，按打印页序；小册子含 -1 空白补位）。</summary>
         internal IReadOnlyList<int> Pages { get { return _pages; } }
+        /// <summary>E：可打印的源页（不含空白补位）。</summary>
+        internal IReadOnlyList<int> PrintablePages { get { return _plan != null && !_browseOnly ? _plan.SourcePages : new int[0]; } }
+        internal bool BrowseOnlyForTest { get { return _browseOnly; } }
+        internal PagePlanResult PlanForTest { get { return _plan; } }
+        internal int ThumbRenderedForTest { get { return _thumbRendered; } }
+        internal bool HasPendingThumbsForTest { get { return _thumbPending.Count > 0; } }
         /// <summary>自检取用：当前显示页在 _pages 里的下标。</summary>
         internal int ShownIndex { get { return _shown; } }
         /// <summary>自检取用：产物是否来自缓存。</summary>
@@ -129,8 +152,8 @@ namespace BatchPrintCN
             _row = row;
             var app = Application.Current;
             _eff = EffectiveOptions.Resolve(owner == null ? new PrintOptions() : owner.ActiveOptions, row.Override);
-            _rangeText = EffectiveOptions.RangeText(row.Override, row.Job.RangeText);
-            _copies = EffectiveOptions.Copies(row.Override, row.Job.Copies);
+            _rangeText = row.EffectiveRangeText;
+            _copies = row.EffectiveCopies;
 
             Title = L("s.PvTitleFmt").Replace("{0}", row.Job.Name);
             // v1.2.2 修（2026-11-14 实机反馈 1 号）：参数编辑条改单排不折行后，860 宽放不下七项＋重置按钮
@@ -334,7 +357,15 @@ namespace BatchPrintCN
             SetBusy(true, IsImageJob ? L("s.PvLoadingImage") : L("s.PvConvertingHint"));
             PreviewKeyDown += OnKeyDownZoom;        // 46 号·增1：Ctrl+0＝适合页面、Ctrl+1＝实际像素
             Loaded += (s, e) => StartLoad();
-            Closed += (s, e) => { if (_owner != null) _owner.PreviewClosed(this); };
+            _row.PropertyChanged += OnRowParamsChanged;
+            Closed += (s, e) =>
+            {
+                _closed = true;
+                _row.PropertyChanged -= OnRowParamsChanged;
+                CancelThumbJobs();
+                if (_pdfLease != null) { _pdfLease.Dispose(); _pdfLease = null; }
+                if (_owner != null) _owner.PreviewClosed(this);
+            };
         }
 
         // ===== 加载：转换（后台）→ 扫描 → 出缩略图与首页 =====
@@ -351,10 +382,11 @@ namespace BatchPrintCN
                 {
                     bool fromCache;
                     string err;
-                    string pdf = PreviewCache.EnsurePdf(_row.Job, null, out fromCache, out err);
+                    PreviewCache.Lease lease = PreviewCache.AcquirePdf(_row.Job, null, out fromCache, out err);
+                    string pdf = lease != null ? lease.Path : null;
                     OverflowScan scan = pdf == null ? null : PageOverflowScanner.Scan(pdf);
                     SourceLayoutFinding src = SourceLayoutProbe.Probe(_row.Job.FilePath, _row.Job.Kind);
-                    return new object[] { pdf, fromCache, err, scan, src };
+                    return new object[] { pdf, fromCache, err, scan, src, lease };
                 });
             }
             catch (Exception ex) { SetBusy(false, L("s.PvRenderFailed") + "：" + ex.Message); return; }
@@ -363,14 +395,26 @@ namespace BatchPrintCN
             _fromCache = (bool)r[1];
             _scan = (OverflowScan)r[3];
             _src = (SourceLayoutFinding)r[4];
-            if (_pdf == null) { SetBusy(false, (r[2] as string) ?? L("s.PvRenderFailed")); return; }
+            _pdfLease = r[5] as PreviewCache.Lease;
+            if (_closed)
+            {
+                if (_pdfLease != null) { _pdfLease.Dispose(); _pdfLease = null; }
+                return;
+            }
+            if (_pdf == null)
+            {
+                if (_pdfLease != null) { _pdfLease.Dispose(); _pdfLease = null; }
+                SetBusy(false, (r[2] as string) ?? L("s.PvRenderFailed"));
+                return;
+            }
             int total = PdfRaster.PageCount(_pdf);
             _totalPages = total;
-            _pages = PagesToShow(total, _rangeText, _eff);
+            RefreshPlanPages();
             _chips.Text = BuildChips();
             ApplyWarning();
+            ApplyPlanBanner();
             BuildThumbs();
-            SetBusy(false, _pages.Count == 0 ? L("s.PvNoPages") : "");
+            SetBusy(false, CurrentHint());
             if (_pages.Count > 0) ShowPage(0);
         }
 
@@ -403,11 +447,13 @@ namespace BatchPrintCN
             _src = null;                 // 源版面体检只吃 docx，图片如实不做
             _fromCache = false;
             _totalPages = 1;
+            _plan = null;
+            _browseOnly = false;
             _pages = new List<int> { 0 };
             _chips.Text = BuildChips();
             ApplyWarning();
             BuildThumbs();
-            SetBusy(false, _pages.Count == 0 ? L("s.PvNoPages") : "");
+            SetBusy(false, "");
             if (_pages.Count > 0) ShowPage(0);
         }
 
@@ -529,6 +575,8 @@ namespace BatchPrintCN
             _pScale = ParamCombo(new[] { "s.PvScaleFit", "s.PvScaleNone", "s.PvScaleShrink", "s.PvScaleStretch", "s.PsScaleCustom" }, 118);
             _pCopies = ParamText(46);
             _pRange = ParamText(84);
+            _pCopies.TextChanged += (s, e) => { if (!_loading) _copiesEdited = true; };
+            _pRange.TextChanged += (s, e) => { if (!_loading) _rangeEdited = true; };
             _pReset = new Button
             {
                 Content = L("s.RowParamsReset"),
@@ -605,6 +653,17 @@ namespace BatchPrintCN
         }
 
         /// <summary>打开时回填：该行覆盖 → 控件（_loading 期间不回写，防自激；与 RowParamsPanel 同口径）。</summary>
+        // 预览是非模态窗口。列表或同一行的另一个预览改动后，立即跟随最新生效值。
+        private void OnRowParamsChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (_closed || _loading) return;
+            if (e.PropertyName == nameof(RowVm.Copies)) _copiesEdited = false;
+            else if (e.PropertyName == nameof(RowVm.RangeText)) _rangeEdited = false;
+            else if (e.PropertyName != nameof(RowVm.IsCustom)) return;
+            BindParams();
+            ReapplyAndRerender();
+        }
+
         private void BindParams()
         {
             if (_pDuplex == null) return;
@@ -617,8 +676,10 @@ namespace BatchPrintCN
                 _pPaper.SelectedIndex = o != null && o.Paper.HasValue ? Array.IndexOf(PaperKinds, o.Paper.Value) + 1 : 0;
                 _pOrient.SelectedIndex = o != null && o.Orientation.HasValue ? (int)o.Orientation.Value + 1 : 0;
                 _pScale.SelectedIndex = o != null && o.Scale.HasValue ? (int)o.Scale.Value + 1 : 0;
-                _pCopies.Text = o != null && o.Copies.HasValue ? o.Copies.Value.ToString() : "";
-                _pRange.Text = o != null && !string.IsNullOrWhiteSpace(o.PageRange) ? o.PageRange : "";
+                // E（V19）：打开预览即显示当前生效值（列表列/覆盖解析后的结果；默认 1 份/全部页仍留空）
+                int effCopies = _row.EffectiveCopies;
+                if (!_copiesEdited) _pCopies.Text = effCopies != 1 ? effCopies.ToString() : "";
+                if (!_rangeEdited) _pRange.Text = _row.EffectiveRangeText ?? "";
             }
             finally { _loading = false; }
         }
@@ -648,7 +709,9 @@ namespace BatchPrintCN
                 Color = _pColor.SelectedIndex >= 1 ? (ColorMode)(_pColor.SelectedIndex - 1) : (ColorMode?)null,
                 Orientation = _pOrient.SelectedIndex >= 1 ? (OrientationMode)(_pOrient.SelectedIndex - 1) : (OrientationMode?)null,
                 Scale = _pScale.SelectedIndex >= 1 ? (ScaleMode)(_pScale.SelectedIndex - 1) : (ScaleMode?)null,
-                PageRange = string.IsNullOrWhiteSpace(_pRange.Text) ? null : _pRange.Text.Trim()
+                // 未编辑的列沿用现值，避免改双面等操作清空其他窗口设置的范围。
+                Copies = prev?.Copies,
+                PageRange = prev?.PageRange
             };
             if (_pPaper.SelectedIndex >= 1)
             {
@@ -658,12 +721,31 @@ namespace BatchPrintCN
             bool customPercent = _pScale.SelectedIndex == (int)ScaleMode.Custom + 1;
             if (customPercent) o.ScalePercent = prev != null && prev.ScalePercent.HasValue ? prev.ScalePercent : (int?)null;
 
-            int copies;
-            if (int.TryParse((_pCopies.Text ?? "").Trim(), out copies) && copies >= 1)
-                o.Copies = Math.Min(99, copies);
-
-            _row.Override = o.HasAny ? o : null;
-            _row.NotifyOverrideChanged();     // 主列表「参数」列与生效范围列跟着联动
+            _loading = true;
+            try
+            {
+                if (_copiesEdited)
+                {
+                    string text = _pCopies.Text.Trim();
+                    int copies = 1;
+                    if (text.Length == 0 || (int.TryParse(text, out copies) && copies >= 1))
+                    {
+                        o.Copies = null;
+                        _row.Copies = Math.Min(RowVm.MaxCopies, copies).ToString();
+                    }
+                    _copiesEdited = false;
+                }
+                if (_rangeEdited)
+                {
+                    o.PageRange = null;
+                    _row.RangeText = _pRange.Text.Trim();
+                    _rangeEdited = false;
+                }
+                _row.Override = o.HasAny ? o : null;
+                _row.NotifyOverrideChanged();
+            }
+            finally { _loading = false; }
+            BindParams();
             ReapplyAndRerender();
         }
 
@@ -683,6 +765,8 @@ namespace BatchPrintCN
                 _pRange.Text = "";
             }
             finally { _loading = false; }
+            // E（V20）：重置清空本窗七项（含份数/页码范围两列），不动参数卡里的版数/小册子/奇偶/纸盒。
+            _copiesEdited = _rangeEdited = true;
             ApplyParams();
         }
 
@@ -691,22 +775,62 @@ namespace BatchPrintCN
         {
             var ov = _row != null ? _row.Override : null;
             _eff = EffectiveOptions.Resolve(_owner == null ? new PrintOptions() : _owner.ActiveOptions, ov);
-            _rangeText = EffectiveOptions.RangeText(ov, _row != null ? _row.Job.RangeText : "");
-            _copies = EffectiveOptions.Copies(ov, _row != null ? _row.Job.Copies : 1);
+            _rangeText = _row != null ? _row.EffectiveRangeText : "";
+            _copies = _row != null ? _row.EffectiveCopies : 1;
             // 顺序有讲究：摘要行里的「全部（N 页）」取的是 _pages.Count，必须先重算页序再刷摘要，
             // 否则改完范围那一屏会显示上一次的页数（2026-10-09 自检抓到并修）。
-            // v1.2.2 修：图片模式同样走这段，但页序不走 PagesToShow——打印引擎对图片整个直出一页、
-            // 不吃范围/奇偶（PrintImage 不调 PageSequence），预览按"将会打印的"口径恒显这一页。
+            // E（V17–V19）：统一走 PrintPlan.Resolve；图片模式恒显单页。
+            bool pagesChanged = false;
             if (_pdf != null || _imagePath != null)
             {
-                _pages = _imagePath != null ? new List<int> { 0 } : PagesToShow(_totalPages, _rangeText, _eff);
+                RefreshPlanPages();
+                pagesChanged = !_thumbsBuilt || ThumbSignature() != _thumbSignature;
                 ApplyWarning();
-                BuildThumbs();
-                SetBusy(false, _pages.Count == 0 ? L("s.PvNoPages") : "");
+                ApplyPlanBanner();
+                BuildThumbs();   // G（V23）：页序未变（如只改份数）时直接跳过，不重绘缩略图
+                SetBusy(false, CurrentHint());
             }
             if (_chips != null) _chips.Text = BuildChips();
             if ((_pdf == null && _imagePath == null) || _pages.Count == 0) return;
-            ShowPage(_shown >= 0 && _shown < _pages.Count ? _shown : 0);   // 范围收窄后页码不越界
+            int target = _shown;
+            if (target < 0 || target >= _pages.Count) target = 0;
+            if (pagesChanged || target != _shown || _pageImage.Source == null) ShowPage(target);   // 只改份数等不重绘大页
+        }
+
+        /// <summary>E（V17–V19）：重算统一页序；无任何可打印页时允许浏览原文但明确标示，不伪装成会打印全部页。</summary>
+        private void RefreshPlanPages()
+        {
+            if (_imagePath != null) { _plan = null; _browseOnly = false; _pages = new List<int> { 0 }; return; }
+            if (_pdf == null) { _plan = null; _browseOnly = false; _pages = new List<int>(); return; }
+            _plan = PrintPlan.Resolve(_totalPages, _rangeText, null, _eff);
+            _browseOnly = _plan.Status != PagePlanStatus.Ok;
+            if (_browseOnly)
+            {
+                _pages = new List<int>();
+                for (int i = 0; i < _totalPages; i++) _pages.Add(i);   // 仅浏览原文（不可打印）
+            }
+            else _pages = _plan.Sequence.ToList();
+        }
+
+        private string BrowseOnlyText()
+        {
+            string reason = _plan != null && _plan.Status == PagePlanStatus.EmptyRangeInvalid
+                ? L("s.PvReasonRangeInvalid") : L("s.PvReasonFilteredEmpty");
+            return L("s.PvBrowseOnlyFmt").Replace("{0}", reason);
+        }
+
+        private string CurrentHint()
+        {
+            if (_browseOnly) return BrowseOnlyText();
+            return _pages.Count == 0 ? L("s.PvNoPages") : "";
+        }
+
+        private void ApplyPlanBanner()
+        {
+            if (!_browseOnly || _warnText == null) return;
+            string msg = BrowseOnlyText();
+            _warnText.Text = string.IsNullOrEmpty(_warnText.Text) ? msg : msg + "　" + _warnText.Text;
+            _warnBar.Visibility = Visibility.Visible;
         }
 
         /// <summary>页码读数（47 号·修3）：还没加载出页时不显示"第 1 / 0 页"这种半成品。</summary>
@@ -716,9 +840,74 @@ namespace BatchPrintCN
             return L("s.PvPageOfFmt").Replace("{0}", (index + 1).ToString()).Replace("{1}", total.ToString());
         }
 
+        private string ThumbSignature()
+        {
+            return ThumbnailSignatureFor(_pdf, _imagePath, _pages);
+        }
+
+        /// <summary>G（V23）：缩略图缓存键只由源文件与页序决定——只改份数/双面等参数不改变签名。</summary>
+        internal static string ThumbnailSignatureFor(string pdfPath, string imagePath, IReadOnlyList<int> pages)
+        {
+            var sb = new StringBuilder();
+            if (imagePath != null) sb.Append("img:").Append(imagePath);
+            else sb.Append("pdf:").Append(pdfPath ?? "");
+            if (pages != null)
+                for (int i = 0; i < pages.Count; i++) sb.Append(',').Append(pages[i]);
+            return sb.ToString();
+        }
+
+        private void CancelThumbJobs()
+        {
+            _thumbVersion++;
+            _thumbPending.Clear();
+            if (_thumbTimer != null)
+            {
+                try { _thumbTimer.Stop(); } catch { }
+                _thumbTimer = null;
+            }
+        }
+
+        private void ScheduleThumbTick(int version)
+        {
+            if (Dispatcher == null) return;
+            var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(1)
+            };
+            timer.Tick += (s, e) =>
+            {
+                if (version != _thumbVersion)
+                {
+                    timer.Stop();
+                    return;
+                }
+                int n = 0;
+                while (n < ThumbBatchPerTick && _thumbPending.Count > 0)
+                {
+                    RenderThumb(_thumbPending.Dequeue());
+                    n++;
+                }
+                if (_thumbPending.Count == 0)
+                {
+                    timer.Stop();
+                    if (ReferenceEquals(_thumbTimer, timer)) _thumbTimer = null;
+                }
+            };
+            _thumbTimer = timer;
+            timer.Start();
+        }
+
         private void BuildThumbs()
         {
+            // G（V23）：同一页序不重绘（只改份数/双面/色彩等不动缩略图）。
+            string sig = ThumbSignature();
+            if (_thumbsBuilt && sig == _thumbSignature && _thumbs.Items.Count == _pages.Count) return;
+            CancelThumbJobs();
+            _thumbSignature = sig;
+            _thumbsBuilt = true;
+            _thumbRendered = 0;
             _thumbs.Items.Clear();
+            _thumbBorders.Clear();
             for (int i = 0; i < _pages.Count; i++)
             {
                 int idx = i;
@@ -733,14 +922,30 @@ namespace BatchPrintCN
                     Cursor = System.Windows.Input.Cursors.Hand,
                     Tag = idx
                 };
-                // v1.2.2 修：图片模式缩略图从图片本身出图（与 PDF 缩略图同一 24dpi 预算）
-                var raster = _imagePath != null ? RasterizeImage(_imagePath, 24) : PdfRaster.Rasterize(_pdf, _pages[i], 24);
-                UIElement inner = raster == null
-                    ? (UIElement)new TextBlock { Text = L("s.PvRenderFailed"), FontSize = 10.5, TextWrapping = TextWrapping.Wrap }
-                    : (UIElement)new Image { Source = ToSource(raster), Width = 104, Stretch = Stretch.Uniform };
-                // 超界的页在缩略图右下角加一枚 ⚠（元素还没认父，先包再交给 Border，避免"逻辑父已被占用"）
-                if (PageProblem(_pages[i]) != null) inner = WrapWithMark(inner);
-                border.Child = inner;
+                _thumbBorders.Add(border);
+                if (_pages[i] < 0)
+                {
+                    // E（V18）：小册子空白补位页明确显示为空白位，不渲染原文
+                    border.Child = BlankThumbText();
+                }
+                else if (i < ThumbInitialBatch)
+                {
+                    RenderThumb(i);
+                }
+                else
+                {
+                    border.Child = new TextBlock
+                    {
+                        Text = "…",
+                        FontSize = 11,
+                        Foreground = Brush(Application.Current, "TextSecondaryBrush", Brushes.Gray),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Width = 104,
+                        TextAlignment = TextAlignment.Center
+                    };
+                    _thumbPending.Enqueue(i);
+                }
                 var cap = new TextBlock
                 {
                     Text = L("s.PvPageFmt").Replace("{0}", (i + 1).ToString()),
@@ -754,6 +959,45 @@ namespace BatchPrintCN
                 border.MouseLeftButtonUp += (s, e) => ShowPage(idx);
                 _thumbs.Items.Add(item);
             }
+            if (_thumbPending.Count > 0) ScheduleThumbTick(_thumbVersion);
+        }
+
+        private UIElement BlankThumbText()
+        {
+            return new TextBlock
+            {
+                Text = L("s.PvBlankPage"),
+                FontSize = 10.5,
+                Foreground = Brush(Application.Current, "TextSecondaryBrush", Brushes.Gray),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Width = 104,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap
+            };
+        }
+
+        private void RenderThumb(int i)
+        {
+            if (i < 0 || i >= _pages.Count || i >= _thumbBorders.Count) return;
+            Border border = _thumbBorders[i];
+            UIElement inner;
+            if (_pages[i] < 0)
+            {
+                inner = BlankThumbText();
+            }
+            else
+            {
+                // v1.2.2 修：图片模式缩略图从图片本身出图（与 PDF 缩略图同一 24dpi 预算）
+                var raster = _imagePath != null ? RasterizeImage(_imagePath, 24) : PdfRaster.Rasterize(_pdf, _pages[i], 24);
+                inner = raster == null
+                    ? (UIElement)new TextBlock { Text = L("s.PvRenderFailed"), FontSize = 10.5, TextWrapping = TextWrapping.Wrap }
+                    : (UIElement)new Image { Source = ToSource(raster), Width = 104, Stretch = Stretch.Uniform };
+                // 超界的页在缩略图右下角加一枚 ⚠（元素还没认父，先包再交给 Border，避免"逻辑父已被占用"）
+                if (PageProblem(_pages[i]) != null) inner = WrapWithMark(inner);
+                _thumbRendered++;
+            }
+            border.Child = inner;
         }
 
         private static UIElement WrapWithMark(UIElement inner)
@@ -778,14 +1022,27 @@ namespace BatchPrintCN
             if (_pdf == null && _imagePath == null) return;
             if (i < 0 || i >= _pages.Count) return;
             _shown = i;
-            // 先量这一页的页面框（不出图），"适合页面"才有依据；否则第一遍会按 100% 白画一次
-            // （图片模式装载时已按自身 DPI 量好 pt 尺寸，不再走 pdfium）
-            double pw0, ph0;
-            if (_imagePath != null) { _pageWpt = _imageWpt; _pageHpt = _imageHpt; }
-            else if (PdfRaster.PageSize(_pdf, _pages[i], out pw0, out ph0)) { _pageWpt = pw0; _pageHpt = ph0; }
             double percent = EffectivePercent();
             double dpi = RenderDpi(percent);
-            var raster = _imagePath != null ? RasterizeImage(_imagePath, dpi) : PdfRaster.Rasterize(_pdf, _pages[i], (float)dpi);
+            PageRaster raster;
+            if (_pages[i] < 0)
+            {
+                // E（V18）：小册子空白补位页（-1）按空白页显示；尺寸取原文首页，避免“适合页面”误算。
+                double bw = 595.3, bh = 841.9, tw, th;
+                if (_pdf != null && PdfRaster.PageSize(_pdf, 0, out tw, out th) && tw > 0 && th > 0) { bw = tw; bh = th; }
+                raster = BlankPageRaster(bw, bh, dpi);
+            }
+            else
+            {
+                // 先量这一页的页面框（不出图），"适合页面"才有依据；否则第一遍会按 100% 白画一次
+                // （图片模式装载时已按自身 DPI 量好 pt 尺寸，不再走 pdfium）
+                double pw0, ph0;
+                if (_imagePath != null) { _pageWpt = _imageWpt; _pageHpt = _imageHpt; }
+                else if (PdfRaster.PageSize(_pdf, _pages[i], out pw0, out ph0)) { _pageWpt = pw0; _pageHpt = ph0; }
+                percent = EffectivePercent();
+                dpi = RenderDpi(percent);
+                raster = _imagePath != null ? RasterizeImage(_imagePath, dpi) : PdfRaster.Rasterize(_pdf, _pages[i], (float)dpi);
+            }
             if (raster == null)
             {
                 _pageImage.Source = null;
@@ -796,7 +1053,8 @@ namespace BatchPrintCN
             }
             _rerenderCount++; _lastRenderDpi = dpi;
             _pageWpt = raster.WidthPt; _pageHpt = raster.HeightPt;
-            _hint.Visibility = Visibility.Collapsed;
+            _hint.Visibility = _browseOnly ? Visibility.Visible : Visibility.Collapsed;
+            if (_browseOnly) { _hint.Text = CurrentHint(); }
             double dipW = PageDip(raster.WidthPt, percent), dipH = PageDip(raster.HeightPt, percent);
             _sheet.Width = dipW; _sheet.Height = dipH;
             _pageImage.Width = dipW; _pageImage.Height = dipH;
@@ -1219,28 +1477,24 @@ namespace BatchPrintCN
         /// </summary>
         internal static List<int> PagesToShow(int total, string rangeText, PrintOptions opt)
         {
-            var list = new List<int>();
-            if (total <= 0) return list;
-            int[] seq = null;
-            try { seq = PrintPlan.PageSequence(total, rangeText, null, opt); } catch { seq = null; }
-            if (seq == null || seq.Length == 0)
-            {
-                for (int i = 0; i < total; i++) list.Add(i);
-                return list;
-            }
-            foreach (int i in seq) if (i >= 0 && i < total && !list.Contains(i)) list.Add(i);
-            list.Sort();
-            return list;
+            // E（V17–V19）：只返回有可打印页的页序（含小册子 -1 空白位）；无有效页返回空表，不再伪回退“显示全部页”。
+            if (total <= 0) return new List<int>();
+            PagePlanResult plan = PrintPlan.Resolve(total, rangeText, null, opt);
+            if (plan.Status != PagePlanStatus.Ok) return new List<int>();
+            return plan.Sequence.ToList();
         }
 
         /// <summary>信息条（类型与转换状态／纸张／缩放／范围／黑白彩色份数）。</summary>
         private string BuildChips()
         {
-            return BuildChipsText(_row, _eff, _rangeText, _copies, _pages.Count, _fromCache, _pdf == null, L);
+            int printable = _browseOnly ? 0 : (_plan != null ? _plan.PrintableCount : _pages.Count);
+            return BuildChipsText(_row, _eff, _rangeText, _copies, printable, _fromCache, _pdf == null, L,
+                _browseOnly, _eff != null && _eff.Booklet, _pages.Count);
         }
 
         /// <summary>信息条文本（纯函数，自检逐字段核对）。</summary>
-        internal static string BuildChipsText(RowVm row, PrintOptions opt, string rangeText, int copies, int shownPages, bool fromCache, bool loading, Func<string, string> res)
+        internal static string BuildChipsText(RowVm row, PrintOptions opt, string rangeText, int copies, int shownPages, bool fromCache, bool loading, Func<string, string> res,
+            bool browseOnly = false, bool booklet = false, int bookletSlots = 0)
         {
             string kind = FileClassifier.KindText(row.Job.Kind);
             // v1.2.2 修（2026-11-14 实机反馈 4 号）：图片＝直接渲染，不报「→ PDF（转换状态）」
@@ -1258,7 +1512,10 @@ namespace BatchPrintCN
                 : opt.EffectiveScale == ScaleMode.ShrinkOnly ? res("s.PvScaleShrink")
                 : opt.EffectiveScale == ScaleMode.StretchFill ? res("s.PvScaleStretch")
                 : res("s.PvScalePercentFmt").Replace("{0}", opt.ScalePercent.ToString());
-            string range = string.IsNullOrWhiteSpace(rangeText)
+            string range;
+            if (browseOnly) range = res("s.PvRangeNone");
+            else if (booklet) range = res("s.PvRangeBookletFmt").Replace("{0}", shownPages.ToString()).Replace("{1}", bookletSlots.ToString());
+            else range = string.IsNullOrWhiteSpace(rangeText)
                 ? res("s.PvRangeAllFmt").Replace("{0}", shownPages.ToString())
                 : res("s.PvRangePickedFmt").Replace("{0}", shownPages.ToString());
             string output = (opt.Color == ColorMode.BlackWhite ? res("s.PvColorBw") : res("s.PvColorColor"))
@@ -1301,11 +1558,12 @@ namespace BatchPrintCN
             _fromCache = src != null && src.Checked;
             int total = PdfRaster.PageCount(pdf);
             _totalPages = total;
-            _pages = PagesToShow(total, _rangeText, _eff);
+            RefreshPlanPages();
             _chips.Text = BuildChips();
             ApplyWarning();
+            ApplyPlanBanner();
             BuildThumbs();
-            SetBusy(false, _pages.Count == 0 ? L("s.PvNoPages") : "");
+            SetBusy(false, CurrentHint());
             if (_pages.Count > 0) ShowPage(0);
         }
 
@@ -1329,11 +1587,13 @@ namespace BatchPrintCN
             _src = null;
             _fromCache = false;
             _totalPages = 1;
+            _plan = null;
+            _browseOnly = false;
             _pages = new List<int> { 0 };
             _chips.Text = BuildChips();
             ApplyWarning();
             BuildThumbs();
-            SetBusy(false, _pages.Count == 0 ? L("s.PvNoPages") : "");
+            SetBusy(false, "");
             if (_pages.Count > 0) ShowPage(0);
         }
 
@@ -1346,6 +1606,24 @@ namespace BatchPrintCN
         internal void QueueForTest() { OnQueueClicked(); }
         /// <summary>自检用：直接切页。</summary>
         internal void ShowPageForTest(int i) { ShowPage(i); }
+
+        /// <summary>E（V18）：小册子空白补位页的白色位图（与 pdfium 位图同构）。</summary>
+        private static PageRaster BlankPageRaster(double widthPt, double heightPt, double dpi)
+        {
+            double wpt = widthPt > 0 ? widthPt : 595.3, hpt = heightPt > 0 ? heightPt : 841.9;
+            int w = Math.Max(1, (int)Math.Round(wpt * dpi / 72.0));
+            int h = Math.Max(1, (int)Math.Round(hpt * dpi / 72.0));
+            const int maxSide = 4096;
+            if (w > maxSide || h > maxSide)
+            {
+                double k = Math.Min((double)maxSide / w, (double)maxSide / h);
+                w = Math.Max(1, (int)(w * k)); h = Math.Max(1, (int)(h * k));
+            }
+            int stride = w * 4;
+            byte[] px = new byte[stride * h];
+            for (int i = 0; i < px.Length; i++) px[i] = 0xFF;
+            return new PageRaster { Width = w, Height = h, Stride = stride, Pixels = px, WidthPt = wpt, HeightPt = hpt };
+        }
 
         private static BitmapSource ToSource(PageRaster r)
         {

@@ -21,17 +21,16 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace BatchPrintCN
 {
     /// <summary>
-    /// 52 号令·返修③：问题反馈日志自动打包直传。
-    /// 打包＝日志目录全部 *.log/*.txt 按修改时间新→旧收进 zip（System.IO.Compression，net8 内置零依赖），
-    /// 总体 ≤ <see cref="MaxBytes"/>；超限先丢最旧重打，仍超＝明确失败（不静默截半包）。
-    /// 直传＝POST {ApiBase}/api/feedback-logs（multipart，zip 魔数校验在服务端），成功返回短期日志包 key；
-    /// key 经 feedback.html?logpkg= 与反馈单关联，孤儿包 7 天过期（服务端口径）。
-    /// 自检走 <see cref="UploadOverride"/> 注入（不打真网络）；打包本体真跑（临时目录，不碰真实日志）。
+    /// 52 号令·返修③ / F（V21）：问题反馈日志打包直传（脱敏 + 预览 + 本次明确确认）。
+    ///
+    /// 仅选择符合应用滚动命名规则的日志，尝试隐藏路径、文件名和旧上传标识。
+    /// 预览使用内存中的压缩包，本次明确确认后才发送一次，取消或未确认不上传。
     /// </summary>
     internal static class LogPackager
     {
@@ -67,95 +66,124 @@ namespace BatchPrintCN
             public bool Ok { get { return Zip != null && Zip.Length > 0; } }
         }
 
-        /// <summary>
-        /// 把日志目录打包为 zip。dir 为空/不存在 → 失败（Reason 说明）；候选文件＝*.log/*.txt 按修改时间新→旧；
-        /// 全打超限 → 从最旧开始丢弃重打；只剩一个文件仍超限 → 失败（单文件超 10MB 明说）。
-        /// </summary>
-        public static Package Build(string dir)
+        /// <summary>清单、样例和压缩包来自同一批脱敏数据。确认后不再访问日志目录。</summary>
+        public sealed class Preview
         {
-            var p = new Package();
+            public Package Attachment { get; init; }
+            public bool Ok => Attachment.Ok;
+            public string Reason => Attachment.Reason;
+            public IReadOnlyList<string> Files { get; init; } = Array.Empty<string>();
+            public int FileCount => Attachment.FileCount;
+            public string SampleText { get; init; } = "";
+        }
+
+        private const RegexOptions MatchOptions =
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
+        private static readonly Regex AppLogNameRx = new Regex(@"^app-[0-9]{8}(?:_[0-9]+)?\.log$", MatchOptions);
+        // 允许路径和文件名包含空格。无法从自由文本可靠判断路径末端时，宁可多隐藏同一行的后半段。
+        private static readonly Regex UserPathRx = new Regex(@"[a-z]:[\\/]Users[\\/][^\r\n""<>|]*", MatchOptions);
+        private static readonly Regex PathRx = new Regex(@"(?:[a-z]:[\\/]|\\\\)[^\r\n""<>|]*", MatchOptions);
+        private static readonly Regex UploadIdRx = new Regex(
+            @"(\blogpkg=|\bkey=|feedback-logs/)[^&\s""'<>]+", MatchOptions);
+        private static readonly Regex FileNameRx = new Regex(
+            @"[^\r\n""<>|\\/:]*\.(pdf|docx?|xlsx?|pptx?|txt|csv|rtf|odt|ods|odp|png|jpe?g|jpe|jfif|bmp|tiff?|gif|webp|emf|wmf)\b",
+            MatchOptions);
+
+        internal static string SanitizeText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string s = UploadIdRx.Replace(text, "$1<redacted>");
+            s = UserPathRx.Replace(s, "<user-path>");
+            s = PathRx.Replace(s, "<path>");
+            return FileNameRx.Replace(s, "<file>.$1");
+        }
+
+        private static byte[] ReadSanitized(FileInfo fi)
+        {
+            // 只读取枚举时看到的长度，避免日志持续增长导致超出本次内存预算。
+            byte[] bytes = new byte[fi.Length];
+            using (var fs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                fs.ReadExactly(bytes);
+            string raw = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
+            return Encoding.UTF8.GetBytes(SanitizeText(raw));
+        }
+
+        public static Preview BuildPreview(string dir)
+        {
+            static Preview Failure(string reason) => new Preview { Attachment = new Package { Reason = reason } };
             try
             {
                 if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                    return Failure("日志目录不存在");
+
+                // 与 FileLogger 的按天滚动、最多 30 份保持一致，跳过无关文件和链接。
+                var files = new DirectoryInfo(dir).EnumerateFiles("app-*.log")
+                    .Where(f => AppLogNameRx.IsMatch(f.Name)
+                        && !f.Attributes.HasFlag(FileAttributes.ReparsePoint) && f.Length > 0)
+                    .OrderByDescending(f => f.LastWriteTimeUtc).ThenByDescending(f => f.Name)
+                    .Take(30);
+                var entries = new List<KeyValuePair<string, byte[]>>();
+                long remaining = MaxBytes * 2L;
+                foreach (var file in files)
                 {
-                    p.Reason = "日志目录不存在";
-                    return p;
-                }
-                var candidates = Directory.GetFiles(dir)
-                    .Where(f =>
+                    if (file.Length > remaining)
                     {
-                        string e = Path.GetExtension(f).ToLowerInvariant();
-                        return e == ".log" || e == ".txt";
-                    })
-                    .Select(f => new FileInfo(f))
-                    .Where(fi => fi.Length > 0)
-                    .OrderByDescending(fi => fi.LastWriteTimeUtc)
-                    .ToList();
-                if (candidates.Count == 0)
-                {
-                    p.Reason = "日志目录没有可打包的日志文件";
-                    return p;
-                }
-                // 超限丢最旧（从列表尾部），只剩一个仍超限＝失败
-                var picked = candidates.ToList();
-                while (picked.Count > 1 && picked.Sum(fi => fi.Length) > MaxBytes * 2L)
-                {
-                    // 粗剪枝：先按原始字节数和剪（zip 压缩后再精剪一轮），避免大量小文件时白压
-                    picked.RemoveAt(picked.Count - 1);
-                }
-                for (int attempt = 0; attempt < picked.Count + 1; attempt++)
-                {
-                    byte[] zip = ZipFiles(picked);
-                    if (zip != null && zip.Length <= MaxBytes)
-                    {
-                        p.Zip = zip;
-                        p.FileCount = picked.Count;
-                        p.Size = zip.Length;
-                        return p;
+                        if (entries.Count == 0) return Failure("最新日志超过 20 MB 读取上限");
+                        break;
                     }
-                    if (picked.Count <= 1)
-                    {
-                        p.Reason = picked.Count == 1 && candidates.Count >= 1
-                            ? "最新单个日志就超过 10MB 上限"
-                            : "日志打包后超过 10MB 上限";
-                        return p;
-                    }
-                    picked.RemoveAt(picked.Count - 1);   // 丢最旧重打
+                    remaining -= file.Length;
+                    entries.Add(new KeyValuePair<string, byte[]>(file.Name, ReadSanitized(file)));
                 }
-                p.Reason = "日志打包未能压进 10MB 上限";
-                return p;
+                if (entries.Count == 0) return Failure("日志目录没有可打包的应用日志");
+
+                // 先按最终压缩大小筛选，再展示实际要发送的文件、字节数和样例。
+                byte[] zip = ZipFiles(entries);
+                while (zip.Length > MaxBytes)
+                {
+                    if (entries.Count == 1) return Failure("最新日志压缩后超过 10 MB 上限");
+                    entries.RemoveAt(entries.Count - 1);
+                    zip = ZipFiles(entries);
+                }
+
+                var samples = new List<string>();
+                foreach (var entry in entries)
+                {
+                    using var reader = new StreamReader(new MemoryStream(entry.Value), Encoding.UTF8);
+                    int count = 0;
+                    while (count < 3 && reader.ReadLine() is string line)
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        samples.Add(line.Length > 240 ? line.Substring(0, 240) + "…" : line);
+                        count++;
+                    }
+                    if (samples.Count >= 6) break;
+                }
+                return new Preview
+                {
+                    Attachment = new Package { Zip = zip, FileCount = entries.Count, Size = zip.Length },
+                    Files = entries.Select(e => e.Key).ToArray(),
+                    SampleText = string.Join(Environment.NewLine, samples)
+                };
             }
             catch (Exception ex)
             {
-                p.Reason = "打包异常：" + ex.Message;
-                return p;
+                return Failure("日志预览生成失败：" + ex.GetType().Name);
             }
         }
 
-        /// <summary>把选中的日志文件收进 zip（内存，不落盘）；空集/异常 → null。</summary>
-        private static byte[] ZipFiles(List<FileInfo> files)
+        private static byte[] ZipFiles(List<KeyValuePair<string, byte[]>> files)
         {
-            try
+            using var ms = new MemoryStream();
+            using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, true))
             {
-                using (var ms = new MemoryStream())
+                foreach (var file in files)
                 {
-                    using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, true))
-                    {
-                        foreach (var fi in files)
-                        {
-                            // 日志目录文件名天然唯一（按时间命名），不做重名探测——Create 模式下读 Entries 会抛 InvalidOperationException（被外层吞成 null，2026-10-06 实战）
-                            var entry = zip.CreateEntry(fi.Name, CompressionLevel.Optimal);
-                            using (var es = entry.Open())
-                            using (var fs = fi.OpenRead())
-                            {
-                                fs.CopyTo(es);
-                            }
-                        }
-                    }
-                    return ms.ToArray();
+                    var entry = zip.CreateEntry(file.Key, CompressionLevel.Optimal);
+                    using var es = entry.Open();
+                    es.Write(file.Value, 0, file.Value.Length);
                 }
             }
-            catch { return null; }
+            return ms.ToArray();
         }
 
         /// <summary>上传 zip → 服务端 key。注入优先；真机走 HttpClient multipart（20 秒超时）。异常只抛给调用方说话，不带原文上屏。</summary>

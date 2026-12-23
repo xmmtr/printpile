@@ -150,7 +150,7 @@ namespace BatchPrintCN
                 WatchEngine.ResetForTest();
                 var fired = new List<string>();
                 WatchEngine.Busy = () => false;
-                WatchEngine.Fire = (r, p) => { fired.Add(Path.GetFileName(p)); return true; };
+                WatchEngine.Fire = t => { fired.Add(Path.GetFileName(t.Path)); return WatchEngine.WatchOfferResult.Accepted; };
                 WatchEngine.Clock = () => DateTime.Now;
                 WatchEngine.Apply(new List<WatchRule> { liveRule });
                 string liveFile = Path.Combine(watchDir, "drop.pdf");

@@ -28,7 +28,6 @@ namespace BatchPrintCN
     /// <see cref="SiteBaseCf"/>（www.printpile.cn）为同站第二域，两域都在下载白名单。
     /// 域名字面量清单（改域名只动 SiteBase / SiteBaseCf 两行）：SiteBase（主路）、SiteBaseCf（同站第二域）、
     /// UpdateChecker.LegacyApiBase（旧 Workers 域，只进白名单不参与请求）。
-    /// 59 号令（2026-10-09）：GitHubUrl 随闭源口径删除，本类不再有 github.com 字面量（原"唯一一处"的清单条目一并收口）。
     /// 别处一律不许再写域名——HomeUrl/ContactUrl/FeedbackSite.UrlBase/UpdateChecker.ApiBase 全部由本类推导。
     /// </summary>
     public static class AboutLinks
@@ -45,15 +44,9 @@ namespace BatchPrintCN
         /// <summary>官网首页（国内主路）。与兜底域同一用途——这一枚是"看产品"。</summary>
         public static readonly string HomeUrl = SiteBase;
 
-        // 78 号令·B3：开源仓库双按钮（关于页"GitHub"/"Gitee"，按钮文字用品牌名原文、不占资源键）。
-        // 真实地址已由需求方提供、77 号令（2026-10-15）回填：GitHub=xmmtr/BatchPrint、Gitee=xmmtr/batch-print（复用旧仓）。
-        /// <summary>开源仓库（GitHub）——需求方 2026-10-15 定址。</summary>
-        public const string GitHubUrl = "https://github.com/xmmtr/BatchPrint";
-        /// <summary>开源仓库（Gitee 国内镜像）——需求方 2026-10-15 定址。</summary>
-        public const string GiteeUrl = "https://gitee.com/xmmtr/batch-print";
-
-        // 59 号令（2026-10-09 需求方拍板）：GitHubUrl 与「GitHub」按钮一并移除（全工程不再出现 github.com 字面量）。
-        // 73 号令（2026-10-15）：产品许可落地页 ContactUrl（license.html）随解锁方案一并删除——本程序不再有收费入口。
+        /// <summary>GitHub 源码仓库和 Gitee 镜像。</summary>
+        public const string GitHubUrl = "https://github.com/xmmtr/printpile";
+        public const string GiteeUrl = "https://gitee.com/xmmtr/printpile";
 
         /// <summary>数据目录（便携化根目录下的 data\，与历史库、缓存同一处）。</summary>
         public static string DataDirectory { get { return AppPaths.DataDir; } }

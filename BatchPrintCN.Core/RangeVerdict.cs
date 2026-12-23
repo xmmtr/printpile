@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 using System.Collections.Generic;
+using System.Linq;
 
 namespace BatchPrintCN
 {
@@ -39,8 +40,40 @@ namespace BatchPrintCN
         public int Valid;                 // 有效页数
         public int Ignored;               // 超出总页数、被静默忽略的页码个数（修6 的文件日志）
         public bool FullWidth;            // 原输入含全角数字/全角减号（修1 归一化后才认出来）
+        /// <summary>E（V17/V18）：写法能解析出页码，但被奇偶筛选/小册子等版式条件滤空。</summary>
+        public bool FilteredEmpty;
 
         public bool TotalKnown { get { return Total > 0; } }
+
+        /// <summary>E（V17–V19）：带版式选项的统一口径——与预览/确认/执行共用 PrintPlan.Resolve。</summary>
+        public static RangeVerdict Build(string rangeText, int total, PrintOptions opt)
+        {
+            RangeVerdict v = Build(rangeText, total);
+            if (opt == null || total <= 0) return v;
+            PagePlanResult plan = PrintPlan.Resolve(total, rangeText, null, opt);
+            if (plan.Status == PagePlanStatus.FilteredEmpty)
+            {
+                v.Mark = RangeMark.Invalid;
+                v.FilteredEmpty = true;
+                v.Valid = 0;
+                v.Pages.Clear();
+                return v;
+            }
+            if (string.IsNullOrWhiteSpace(rangeText)) return v;   // 未填保持 Empty 语义（有效时）
+            if (plan.Status == PagePlanStatus.EmptyRangeInvalid)
+            {
+                v.Mark = RangeMark.Invalid;
+                v.Valid = 0;
+                v.Ignored = plan.IgnoredCount;
+                v.Pages.Clear();
+                return v;
+            }
+            v.Pages = plan.SourcePages.Select(i => i + 1).ToList();
+            v.Valid = v.Pages.Count;
+            v.Ignored = plan.IgnoredCount;
+            v.Mark = v.Ignored > 0 ? RangeMark.Partial : RangeMark.Ok;
+            return v;
+        }
 
         public static RangeVerdict Build(string rangeText, int total)
         {

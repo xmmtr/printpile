@@ -37,30 +37,82 @@ namespace BatchPrintCN
     // V4.2.3 M4 拆分：文件添加/移除/拖拽/Ctrl+V 粘贴（原样搬移，零行为变化）。
     public partial class MainWindow
     {
+        private ImportSummary _lastImportSummary;
+        internal ImportSummary LastImportSummaryForTest { get { return _lastImportSummary; } }
+
         private void AddFiles(IEnumerable<string> paths)
         {
-            if (paths == null) return;
-            if (_printBusy) return;   // 修整19（五批）：添加的唯一收口——按钮、拖拽、Ctrl+V 三条路都进这里，打印中一律不接受
+            // Ctrl+V 也可能带入文件夹。由 RunImport 统一判断是否需要确认，纯文件照常直接加入。
+            RunImport(paths, true);
+        }
+
+        /// <summary>G（V22）：按钮、拖入文件/文件夹、Ctrl+V 共用的导入收口；返回实际加入行数。</summary>
+        private int RunImport(IEnumerable<string> paths, bool askConfirmForFolder)
+        {
+            if (paths == null) return 0;
+            if (_printBusy) return 0;   // 修整19（五批）：添加的唯一收口——按钮、拖拽、Ctrl+V 三条路都进这里，打印中一律不接受
+            List<string> inputs = paths.ToList();
+            ImportSummary summary;
+            try
+            {
+                summary = FileImportPlanner.Plan(inputs, _rows.Select(r => r.Job.FilePath));
+            }
+            catch (Exception ex)
+            {
+                AppendLog(L("s.Error") + ": " + ex.Message);
+                return 0;
+            }
+            _lastImportSummary = summary;
+            if (summary.Cancelled)
+            {
+                AppendLog(L("s.ImportCancelled"));
+                UpdateStatus();
+                return 0;
+            }
+            bool hasFolder = inputs.Any(p => Directory.Exists(p));
+            if (askConfirmForFolder && hasFolder && summary.AddedPaths.Count > 0 && IsVisible)
+            {
+                string msg = ImportSummaryText(summary) + "\n\n" + L("s.ImportConfirm");
+                if (MessageBox.Show(this, msg, L("s.ImportConfirmTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                {
+                    AppendLog(L("s.ImportCancelled"));
+                    UpdateStatus();
+                    return 0;
+                }
+            }
             int added = 0;
-            foreach (string path in paths)
+            var current = new HashSet<string>(_rows.Select(r => r.Job.FilePath), StringComparer.OrdinalIgnoreCase);
+            foreach (PrintJob job in summary.Jobs)
             {
                 try
                 {
-                    if (!File.Exists(path)) continue;
-                    PrintJob job = FileClassifier.CreateJob(path);
-                    if (job == null) continue;
-                    if (_rows.Any(r => string.Equals(r.Job.FilePath, path, StringComparison.OrdinalIgnoreCase))) continue;
-                    _rows.Add(new RowVm(job));
+                    if (!current.Add(job.FilePath)) continue;   // G（V23）：大目录导入用哈希集去重，避免逐行 O(n²) 查找
+                    var row = new RowVm(job);
+                    row.SetGlobalOptionsHint(_options);
+                    _rows.Add(row);
                     added++;
                 }
-                catch (Exception ex) { AppendLog(L("s.LogAddFailed") + path + " → " + ex.Message); }
+                catch (Exception ex) { AppendLog(L("s.LogAddFailed") + job.FilePath + " → " + ex.Message); }
             }
             AppendLog(L("s.LogAdded").Replace("{0}", added.ToString()).Replace("{1}", _rows.Count.ToString()));
+            if (summary.Skipped > 0) AppendLog(ImportSummaryText(summary));
             UpdateStatus();
+            return added;
+        }
+
+        private string ImportSummaryText(ImportSummary s)
+        {
+            return L("s.ImportSummaryFmt")
+                .Replace("{0}", s.AddedPaths.Count.ToString())
+                .Replace("{1}", s.Duplicates.ToString())
+                .Replace("{2}", s.Unsupported.ToString())
+                .Replace("{3}", s.NoAccess.ToString())
+                .Replace("{4}", s.Missing.ToString());
         }
 
         /// <summary>修整19 断言用：走真实 AddFiles 收口（返回调用后的行数，用来证明"打印中不接受新文件"）。</summary>
         internal int AddFilesForTest(IEnumerable<string> paths) { AddFiles(paths); return _rows.Count; }
+        internal int ImportPathsForTest(IEnumerable<string> paths) { return RunImport(paths, false); }
 
         private void OnAddFiles(object sender, RoutedEventArgs e)
         {
@@ -75,11 +127,10 @@ namespace BatchPrintCN
 
         private void OnAddFolder(object sender, RoutedEventArgs e)
         {
-            // 添加文件夹：只弹一次选文件夹对话框；选定后直接递归添加该目录下全部支持打印的文件，无预览弹窗。
-            // V4.2.3 M2：改用 WPF 自带的 Microsoft.Win32.OpenFolderDialog（.NET 8+），不再依赖 WinForms FolderBrowserDialog。
+            // G（V22）：与拖入文件夹共用 RunImport（同一递归枚举与分类/计数/确认取消），不再各走各的枚举。
             var dlg = new Microsoft.Win32.OpenFolderDialog { Title = L("s.AddFolder"), Multiselect = false };
             if (dlg.ShowDialog(this) != true) return;
-            try { AddFiles(Directory.GetFiles(dlg.FolderName, "*", SearchOption.AllDirectories)); }
+            try { RunImport(new[] { dlg.FolderName }, true); }
             catch (Exception ex) { MessageBox.Show(this, L("s.Error") + ": " + ex.Message, L("s.Error"), MessageBoxButton.OK, MessageBoxImage.Error); }
         }
 
@@ -123,18 +174,36 @@ namespace BatchPrintCN
         private void OnDrop(object sender, System.Windows.DragEventArgs e)
         {
             if (_printBusy) return;
-            if (e.Data.GetDataPresent(DataFormats.FileDrop)) AddFiles(e.Data.GetData(DataFormats.FileDrop) as string[]);
+            if (e.Data.GetDataPresent(DataFormats.FileDrop)) RunImport(e.Data.GetData(DataFormats.FileDrop) as string[], true);
+        }
+
+        /// <summary>G（V22）：全局 Ctrl+V 只处理非文本编辑焦点——输入框/参数框里的粘贴交给控件本身，不再被拦截。</summary>
+        internal static bool ShouldInterceptPaste(Key key, ModifierKeys modifiers, bool textEditingFocus)
+        {
+            if (key != Key.V || (modifiers & ModifierKeys.Control) != ModifierKeys.Control) return false;
+            return !textEditingFocus;
+        }
+
+        private static bool IsTextEditingFocus()
+        {
+            DependencyObject d = Keyboard.FocusedElement as DependencyObject;
+            while (d != null)
+            {
+                if (d is System.Windows.Controls.Primitives.TextBoxBase) return true;
+                if (d is PasswordBox) return true;
+                try { d = System.Windows.Media.VisualTreeHelper.GetParent(d); }
+                catch { d = null; }
+            }
+            return false;
         }
 
         /// <summary>R5：Ctrl+V 从剪贴板粘贴文件（已复制/剪切的文件直接加入打印列表）。修整19：打印途中不接收。</summary>
         private void OnPreviewKeyDown(object sender, KeyEventArgs e)
         {
             if (_printBusy) return;
-            if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
-            {
-                PasteFromClipboard();
-                e.Handled = true;
-            }
+            if (!ShouldInterceptPaste(e.Key, Keyboard.Modifiers, IsTextEditingFocus())) return;
+            PasteFromClipboard();
+            e.Handled = true;
         }
 
         private void PasteFromClipboard()

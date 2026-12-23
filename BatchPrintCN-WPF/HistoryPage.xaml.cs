@@ -491,19 +491,23 @@ namespace BatchPrintCN
             }
         }
 
-        /// <summary>V4.2：CSV 写出（UTF-8 带 BOM；列：文件名/原文件所在路径/后缀/份数/页数/状态/时间/打印机/引擎）。</summary>
-        private static void WriteCsv(string path, List<SqliteStore.HistoryRow> rows)
+        /// <summary>V4.2 / V25：CSV 写出（UTF-8 带 BOM；含源页数/选中页数/每面版数/份数/预计面数，预计值明确标注估算）。</summary>
+        internal static void WriteCsv(string path, List<SqliteStore.HistoryRow> rows)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("文件名,原文件所在路径,后缀,份数,页数,状态,时间,打印机,引擎");
+            sb.AppendLine("文件名,原文件所在路径,后缀,源页数,选中页数,每面版数,份数,预计每份面数,预计总面数(估算),状态,时间,打印机,引擎");
             foreach (SqliteStore.HistoryRow r in rows)
             {
                 sb.AppendLine(string.Join(",",
                     CsvCell(r.Name),
                     CsvCell(r.FolderText),
                     CsvCell(r.Ext),
+                    r.EffectiveSourcePages > 0 ? r.EffectiveSourcePages.ToString() : "",
+                    r.SelectedPages > 0 ? r.SelectedPages.ToString() : "",
+                    r.PagesPerSheet > 0 ? r.PagesPerSheet.ToString() : "",
                     r.Copies.ToString(),
-                    r.Pages.ToString(),
+                    r.EstimatedSidesPerCopy > 0 ? r.EstimatedSidesPerCopy.ToString() : "",
+                    r.EstimatedTotalSides > 0 ? r.EstimatedTotalSides.ToString() : "",
                     CsvCell(r.StatusText),
                     r.Time.ToString("yyyy-MM-dd HH:mm:ss"),
                     CsvCell(r.Printer),
